@@ -92,7 +92,7 @@ base_selection_probability = score / sum(all_candidate_scores)
 
 Only attributable upstream network/stream failures and selected HTTP errors (including 401/403, 408, 429, and 5xx by default for new sites) affect site health and cooldown. Client cancellation, local validation failures, and credential-resolution failures before an upstream call do not count as upstream failures. Ordinary 400 responses are not retried by default; structured `session_turn_limit_exceeded` is handled by the continuation logic.
 
-A site timeout is the total timeout for that attempt; the first-output wait defaults to 90 seconds and cannot exceed the site timeout in practice. Tune site timeouts for slow providers. Once output is committed, the gateway never retries that request.
+Set `firstOutputTimeoutMs` per site in the dashboard (default: 90 seconds). A shorter value, such as 30–60 seconds for slow or unstable endpoints, moves an uncommitted stream to the next candidate sooner. The effective wait is bounded by the site's total `timeoutMs`; total request duration still uses that separate limit. Once output is committed, the gateway never retries that request.
 
 ## Session continuation and compatibility limits
 
@@ -214,7 +214,7 @@ TTFT 因子 = clamp(sqrt(30 秒 / TTFT), 0.4, 2)
 
 只有上游可归因的网络/流错误、401/403认证或权限拒绝、408、429、5xx 等结果会降低健康权重并触发冷却。客户端取消、凭据解析失败和本地接续校验拒绝不会误算成上游故障。普通400默认不重试；结构化 `session_turn_limit_exceeded` 由接续逻辑单独处理。未满50条样本时使用中性先验。
 
-每站默认总超时为 60 秒，首输出等待默认上限为 90 秒；总超时仍由站点设置控制。若要允许首输出等待达到 90 秒，站点总超时需相应调高。首输出提交后绝不重试。
+管理页可逐站设置 `firstOutputTimeoutMs`（首输出等待，缺省90秒）。对慢或不稳定站可设30～60秒，尚未提交响应时更早换备用。实际首输出等待不超过该站整次请求的 `timeoutMs`；两项设置分别限制首输出和总时长。输出提交后仍不重发。摘要失败记录包含上游HTTP状态以便排查。
 
 ## 长会话接续的限制
 

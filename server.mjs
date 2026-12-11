@@ -42,7 +42,7 @@ export function validateConfig(input) {
     const statuses=(s.retryStatuses || [401,403,408,429,500,502,503,504]).map(n=>int(n,500,400,599));
     return {id,name:text(s.name)||id,baseURL:url.href.replace(/\/$/,''),protocol:s.protocol,enabled:s.enabled!==false,models,
       credentialRef:text(s.credentialRef || ''),sourceProviderId:text(s.sourceProviderId || ''),headers,bodyOverrides,
-      timeoutMs:int(s.timeoutMs,60000,1000,300000),autoContinue:s.autoContinue===true,maxConcurrency:int(s.maxConcurrency,10,1,64),rpm:int(s.rpm,0,0,100000),cooldownMs:int(s.cooldownMs,30000,0,3600000),retryStatuses:statuses};
+      timeoutMs:int(s.timeoutMs,60000,1000,300000),firstOutputTimeoutMs:int(s.firstOutputTimeoutMs,90000,1000,300000),autoContinue:s.autoContinue===true,maxConcurrency:int(s.maxConcurrency,10,1,64),rpm:int(s.rpm,0,0,100000),cooldownMs:int(s.cooldownMs,30000,0,3600000),retryStatuses:statuses};
   });
   const aliases=new Set(); const gids=new Set();
   const groups=input.groups.map(g=>{
@@ -122,14 +122,13 @@ function observeSse(protocol) {
   };
 }
 
-export async function createApp({dataDir=defaultDataDir,authResolver=resolveSiteAuth,importer=importDshSites,config:initialConfig,adminToken=randomBytes(32).toString('hex'),firstOutputTimeoutMs=90000,adaptiveRandom=Math.random}={}) {
+export async function createApp({dataDir=defaultDataDir,authResolver=resolveSiteAuth,importer=importDshSites,config:initialConfig,adminToken=randomBytes(32).toString('hex'),adaptiveRandom=Math.random}={}) {
   let config; const configFile=path.join(dataDir,'config.json');
   if(initialConfig) config=validateConfig(initialConfig);
   else {
     try{config=validateConfig(JSON.parse(await readFile(configFile,'utf8')));}catch(e){if(e.code!=='ENOENT') throw new Error('配置无法读取，请检查本地 config.json；未覆盖原文件'); config={sites:[],groups:[]};}
   }
   const states=new Map(); const logs=[]; let saving=Promise.resolve();
-  firstOutputTimeoutMs=int(firstOutputTimeoutMs,90000,1000,300000);
   const continuation=createContinuation();
   const adaptive=createAdaptiveRouter({random:adaptiveRandom,windowSize:50,persistenceFile:path.join(dataDir,'adaptive.json')});
   await adaptive.ready();
@@ -211,8 +210,9 @@ export async function createApp({dataDir=defaultDataDir,authResolver=resolveSite
       attemptedSites.add(site.id);
       const stepStart=Date.now(); let upstreamStatus=0; let committed=false; let upstreamStreamError=false; let firstOutputTimedOut=false;let siteTimedOut=false;
       const controller=new AbortController(); const timer=setTimeout(()=>{siteTimedOut=true;controller.abort();},site.timeoutMs);
+      const firstOutputLimit=Math.min(site.firstOutputTimeoutMs,site.timeoutMs);
       const signal=AbortSignal.any([controller.signal,clientController.signal]);
-      let firstOutputTimer=body.stream?setTimeout(()=>{firstOutputTimedOut=true;controller.abort();},firstOutputTimeoutMs):null;
+      let firstOutputTimer=body.stream?setTimeout(()=>{firstOutputTimedOut=true;controller.abort();},firstOutputLimit):null;
       let continuationRequest; let response; let firstOutputMs=null;let receivedUpstream=false;
       try {
         continuationRequest=continuation.open(site,body,req.headers);
@@ -226,7 +226,7 @@ export async function createApp({dataDir=defaultDataDir,authResolver=resolveSite
             extraRequest();
             const summaryHeaders=Object.fromEntries(['session_id','x-session-id','x-session-affinity','x-client-request-id'].map(name=>[name,summaryBody.prompt_cache_key]));
             const response=await upstream({...site,bodyOverrides:{}},candidate.model,summaryBody,signal,summaryHeaders,{kind:'summary',clientSignal:clientController.signal});
-            if(!response.ok) {const status=response.status;await response.body?.cancel();throw Object.assign(new HttpError(502,'自动接续的摘要请求失败'),{upstreamFailure:penalizedStatus(status),upstreamHttpStatus:status});}
+            if(!response.ok) {const status=response.status;await response.body?.cancel();throw Object.assign(new HttpError(502,`自动接续的摘要请求失败（HTTP ${status}）`),{upstreamFailure:penalizedStatus(status),upstreamHttpStatus:status});}
             return boundedJson(response);
           });
           attempts.push({siteId:site.id,model:candidate.model,status:200,reason:`自动摘要接续：${reason}`});
@@ -282,7 +282,7 @@ export async function createApp({dataDir=defaultDataDir,authResolver=resolveSite
         attempts.push({siteId:site.id,model:candidate.model,status:200,latencyMs:Date.now()-stepStart,reason:'成功'});
         record({id:requestId,alias:group.alias,ok:true,siteId:site.id,model:candidate.model,latencyMs:Date.now()-started,attempts}); return;
       } catch(e) {
-        if(firstOutputTimedOut) e=new HttpError(504,`首输出等待超过 ${Math.round(firstOutputTimeoutMs/1000)} 秒`);
+        if(firstOutputTimedOut) e=new HttpError(504,`首输出等待超过 ${Math.round(firstOutputLimit/1000)} 秒`);
         metrics.error(response);
         if(clientController.signal.aborted && !upstreamStreamError)return;
         lastStatus=e.status || 502;
