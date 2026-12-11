@@ -130,7 +130,7 @@ test('zero generation duration has null TPS even with real usage',()=>fixture(as
 test('gateway tool validation failure is an error, never a successful metrics sample',()=>integration(async({mock,gateway})=>{
   const upstream=await mock((req,res)=>{res.writeHead(200,{'content-type':'text/event-stream'});res.end(event({type:'response.completed',response:{output:[{type:'function_call',id:'f',call_id:'c',name:'read',arguments:'invalid'}],usage:{input_tokens:2,output_tokens:1}}}));});
   const app=await gateway({sites:[site('a',upstream)],groups:[group(['a'])]});
-  const response=await app.request({stream:true});assert.equal(response.status,502);await response.text();
+  const response=await app.request({stream:true});assert.equal(response.status,503);await response.text();
   const result=await app.metrics(1);assert.equal(result.summary.calls,1);assert.equal(result.summary.errors,1);assert.equal(result.summary.successes,0);
 }));
 
@@ -141,6 +141,6 @@ test('invalid summary JSON is an error and prevents a phantom relay retry',()=>i
     json(res,400,{code:'session_turn_limit_exceeded',type:'invalid_request_error'});
   });
   const app=await gateway({sites:[site('a',upstream,{autoContinue:true,retryStatuses:[400]})],groups:[group(['a'])]});
-  const response=await app.request({input,prompt_cache_key:'session'});assert.equal(response.status,502);await response.text();
+  const response=await app.request({input,prompt_cache_key:'session'});assert.equal(response.status,503);await response.text();
   const result=await app.metrics(1);assert.equal(result.summary.calls,2);assert.equal(result.summary.errors,2);assert.equal(result.summary.successes,0);assert.equal(result.rows.find(row=>row.kind==='summary').errors,1);
 }));

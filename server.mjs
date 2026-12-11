@@ -293,6 +293,7 @@ export async function createApp({dataDir=defaultDataDir,authResolver=resolveSite
     }
     record({id:requestId,alias:group.alias,ok:false,latencyMs:Date.now()-started,attempts});
     if(terminalStatus!==null)send(res,terminalStatus,{error:{message:`上游线路拒绝请求（HTTP ${terminalStatus}），已按本站策略停止重试`,type:'upstream_rejected',request_id:requestId}});
+    else if(opaque && routeCandidates.length===1 && attempts.some(a=>a.siteId===routeCandidates[0].siteId && a.status>=400 && a.status<=599))send(res,lastStatus,{error:{message:`固定会话线路拒绝请求（HTTP ${lastStatus}），未跨站重试`,type:'pinned_upstream_rejected',request_id:requestId}});
     else send(res,503,{error:{message:'当前分组没有可用线路；请稍后重试并查看管理页尝试记录',type:'route_pool_unavailable',request_id:requestId,last_upstream_status:lastStatus>=400&&lastStatus<=599?lastStatus:null}});
   }
   const server=http.createServer(async(req,res)=>{
