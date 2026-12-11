@@ -109,6 +109,18 @@ test('显式配置400时可切换同组其他模型', async () => fixture(async 
   assert.deepEqual(seen,['a:upstream-model','b:upstream-model','c:upstream-model','d:upstream-model','c:secondary']);
 }));
 
+test('Route exhaustion is 503; a non-retryable upstream 400 remains explicit', async () => fixture(async ({mock,gateway})=>{
+ let calls=0;
+ const upstream=await mock((req,res)=>{calls++;reply(res,400,{error:{message:'provider rejected request'}});});
+ const app=await gateway({sites:[site('a',upstream,{retryStatuses:[400],cooldownMs:0})],groups:[group(['a'])]});
+ let response=await app.request();assert.equal(response.status,503);let result=await response.json();assert.equal(result.error.type,'route_pool_unavailable');assert.equal(result.error.last_upstream_status,400);assert.equal(calls,1);
+ const config=app.state().config;config.sites[0].retryStatuses=[];await app.save(config);
+ response=await app.request();assert.equal(response.status,400);result=await response.json();assert.equal(result.error.type,'upstream_rejected');assert.equal(calls,2);
+ config.sites[0].enabled=false;await app.save(config);
+ response=await app.request();assert.equal(response.status,503);result=await response.json();assert.equal(result.error.type,'route_pool_unavailable');assert.equal(calls,2);
+}));
+
+
 test('Responses: 503 按候选顺序切换，映射模型并保留工具及参数', async () => fixture(async ({mock,gateway}) => {
   const attempts=[]; let received;
   const first=await mock(async (req,res) => {attempts.push('first'); assert.equal(req.url,'/v1/responses'); await readJson(req); reply(res,503,{error:{message:'busy'}});});

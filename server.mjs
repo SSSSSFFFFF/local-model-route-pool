@@ -196,7 +196,7 @@ export async function createApp({dataDir=defaultDataDir,authResolver=resolveSite
     if(body.stream!==undefined && typeof body.stream!=='boolean') throw new HttpError(400,'stream 应为布尔值');
     const clientController=new AbortController(); res.on('close',()=>{if(!res.writableFinished) clientController.abort();});
     const attemptedSites=new Set();
-    const requestId=randomBytes(6).toString('hex'); const attempts=[]; const started=Date.now(); let lastStatus=503;
+    const requestId=randomBytes(6).toString('hex'); const attempts=[]; const started=Date.now(); let lastStatus=503,terminalStatus=null;
     const affinity=body.prompt_cache_key || req.headers['session_id'] || req.headers['x-session-id'] || req.headers['x-session-affinity'];
     const sessionKey=adaptive.sessionKey(affinity?`${group.id}\0${protocol}\0${affinity}`:null);
     const opaque=!!(body.previous_response_id || body.conversation || Array.isArray(body.input)&&body.input.some(item=>item?.type==='item_reference'));
@@ -250,7 +250,7 @@ export async function createApp({dataDir=defaultDataDir,authResolver=resolveSite
           const penalize=penalizedStatus(response.status);if(penalize)failed(site,response.status);adaptive.record(site.id,candidate.model,{success:false,latencyMs:Date.now()-stepStart,penalize});if(penalize)adaptive.forget(sessionKey,site.id,candidate.model);
           attempts.push({siteId:site.id,model:candidate.model,status:response.status,latencyMs:Date.now()-stepStart,reason:`HTTP ${response.status}`});
           // Retry rules belong to each site. A non-retryable request failure ends the attempt chain.
-          if(!site.retryStatuses.includes(response.status)) break;
+          if(!site.retryStatuses.includes(response.status)){terminalStatus=response.status;break;}
           continue;
         }
         if(body.stream) {
@@ -292,7 +292,8 @@ export async function createApp({dataDir=defaultDataDir,authResolver=resolveSite
       } finally {clearTimeout(firstOutputTimer);continuationRequest?.close();clearTimeout(timer);slot.release();}
     }
     record({id:requestId,alias:group.alias,ok:false,latencyMs:Date.now()-started,attempts});
-    send(res,lastStatus>=400 && lastStatus<=599?lastStatus:503,{error:{message:'当前分组没有可用线路；请在管理页查看尝试记录',type:'route_pool_unavailable',request_id:requestId}});
+    if(terminalStatus!==null)send(res,terminalStatus,{error:{message:`上游线路拒绝请求（HTTP ${terminalStatus}），已按本站策略停止重试`,type:'upstream_rejected',request_id:requestId}});
+    else send(res,503,{error:{message:'当前分组没有可用线路；请稍后重试并查看管理页尝试记录',type:'route_pool_unavailable',request_id:requestId,last_upstream_status:lastStatus>=400&&lastStatus<=599?lastStatus:null}});
   }
   const server=http.createServer(async(req,res)=>{
     try {
