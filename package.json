@@ -1,0 +1,15 @@
+{
+  "name": "local-model-route-pool",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Local model gateway with a web management console",
+  "license": "MIT",
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test gateway.test.mjs adaptive.test.mjs adaptive-route.test.mjs continuation.test.mjs metrics.test.mjs first-output-timeout.test.mjs",
+    "release:prepare": "node scripts/prepare-release.mjs"
+  },
+  "dependencies": {"yaml": "^2.8.1"},
+  "engines": {"node": ">=22"}
+}

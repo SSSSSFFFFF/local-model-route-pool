@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark"><meta name="referrer" content="no-referrer">
+  <title>模型线路池</title><link rel="stylesheet" href="/style.css"><script defer src="/app.js"></script>
+</head>
+<body>
+<div class="shell">
+  <aside class="sidebar">
+    <a class="brand" href="#"><span class="brand-icon">⇄</span><span>模型线路池<small>LOCAL ROUTE POOL</small></span></a>
+    <div class="nav-label">工作空间</div>
+    <nav aria-label="主导航">
+      <button data-page="overview" class="active"><span>◫</span>概览</button>
+      <button data-page="sites"><span>⌘</span>站点</button>
+      <button data-page="groups"><span>⇌</span>路由分组</button>
+      <button data-page="metrics"><span>▥</span>使用统计</button>
+      <button data-page="logs"><span>≡</span>请求记录</button>
+    </nav>
+    <div class="sidebar-bottom"><span class="status-dot"></span>本地运行 · 配置保存在本机</div>
+  </aside>
+  <main>
+    <header class="topbar"><div><div class="eyebrow">你的模型，一处调度</div><h1 id="page-title">概览</h1></div><div class="header-actions"><button id="refresh" class="button secondary">↻ 刷新</button><button id="import" class="button secondary">导入 DSH 站点</button><button id="add" class="button primary" hidden>＋ 新增站点</button></div></header>
+    <div id="notice" role="status" hidden></div>
+    <section id="content" aria-live="polite"><div class="empty">正在连接本地服务…</div></section>
+    <footer>模型线路池 <span>连接 → 按健康度抽样 → 返回可用结果</span></footer>
+  </main>
+</div>
+<dialog id="editor"><form id="editor-form"><header class="dialog-heading"><div><span class="eyebrow">线路配置</span><h2 id="editor-title"></h2></div><button type="button" id="close-dialog" class="icon-button" aria-label="关闭">×</button></header><div id="editor-fields"></div><div id="editor-error" class="error-text" role="alert"></div><footer class="dialog-footer"><button type="button" id="cancel-dialog" class="button secondary">取消</button><button type="submit" id="save" class="button primary">保存配置</button></footer></form></dialog>
+</body>
+</html>

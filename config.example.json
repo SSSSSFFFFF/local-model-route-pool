@@ -1,0 +1,54 @@
+{
+  "sites": [
+    {
+      "id": "provider-a",
+      "name": "Provider A",
+      "baseURL": "https://provider-a.example/v1",
+      "protocol": "responses",
+      "enabled": true,
+      "models": ["upstream-model-a"],
+      "credentialRef": "PROVIDER_A_API_KEY",
+      "sourceProviderId": "",
+      "headers": {},
+      "bodyOverrides": {},
+      "timeoutMs": 180000,
+      "autoContinue": false,
+      "maxConcurrency": 10,
+      "rpm": 0,
+      "cooldownMs": 30000,
+      "retryStatuses": [401, 403, 408, 429, 500, 502, 503, 504]
+    },
+    {
+      "id": "provider-b",
+      "name": "Provider B",
+      "baseURL": "https://provider-b.example/v1",
+      "protocol": "responses",
+      "enabled": true,
+      "models": ["upstream-model-b"],
+      "credentialRef": "PROVIDER_B_API_KEY",
+      "sourceProviderId": "",
+      "headers": {},
+      "bodyOverrides": {},
+      "timeoutMs": 180000,
+      "autoContinue": false,
+      "maxConcurrency": 10,
+      "rpm": 0,
+      "cooldownMs": 30000,
+      "retryStatuses": [401, 403, 408, 429, 500, 502, 503, 504]
+    }
+  ],
+  "groups": [
+    {
+      "id": "gpt-pool",
+      "name": "gpt",
+      "alias": "gpt",
+      "protocol": "responses",
+      "enabled": true,
+      "allowModelFallback": true,
+      "candidates": [
+        {"siteId": "provider-a", "model": "upstream-model-a"},
+        {"siteId": "provider-b", "model": "upstream-model-b"}
+      ]
+    }
+  ]
+}

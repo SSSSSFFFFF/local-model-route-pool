@@ -1,0 +1,28 @@
+node_modules/
+coverage/
+dist/
+*.log
+npm-debug.log*
+*.tmp
+.DS_Store
+Thumbs.db
+*.png
+
+# Local runtime state and secrets must stay outside the source repository.
+config.json
+metrics.json
+adaptive.json
+.env
+.env.*
+
+# Machine-specific integration and investigation artifacts.
+shortcut-backups/
+browser-*.mjs
+*-browser-*.mjs
+pawfolio-*.mjs
+pawfolio-*.json
+verify-*.mjs
+deploy-*.ps1
+set-gpt-retry-policy.ps1
+launch-dsh.ps1
+launch-dsh.vbs
