@@ -42,7 +42,7 @@ test('SSE: created之后报错或正常断流但未完成时自动换站', async
     assert.equal(response.status,200);assert.match(await response.text(),/response.completed/);
     assert.equal(backupCalls,1);
     for(let i=0;i<50&&!app.state().runtime.logs.length;i++)await new Promise(r=>setTimeout(r,2));
-    assert.deepEqual(app.state().runtime.logs[0].attempts.map(a=>a.status),[502,200]);
+    assert.deepEqual(app.state().runtime.logs[0].attempts.map(a=>a.status),[502,502,200]);
   }
 }));
 
@@ -66,7 +66,7 @@ test('接续: 触顶后摘要重试且后续历史使用检查点，失败则换
     assert.equal(backupCalls,failSummary?1:0);
     assert.equal(seen[1].body.stream,false);assert.equal(seen[1].body.tools,undefined);
     assert.notEqual(seen[1].body.prompt_cache_key,'client-session');
-    if(failSummary) {assert.equal(seen.length,2);assert.equal(app.state().runtime.logs[0].attempts.at(-1).siteId,'b');continue;}
+    if(failSummary) {assert.equal(seen.length,4);assert.equal(app.state().runtime.logs[0].attempts.at(-1).siteId,'b');continue;}
     const recovered=seen[2];
     assert.equal(recovered.headers.session_id,recovered.body.prompt_cache_key);
     assert.notEqual(recovered.body.prompt_cache_key,seen[1].body.prompt_cache_key);
@@ -86,7 +86,7 @@ test('401/403 authorization failures are retried but malformed-request 400 is no
   const first=await mock((req,res)=>{firstCalls++;reply(res,status,{error:{message:'access denied'}});});
   const backup=await mock((req,res)=>{backupCalls++;reply(res,200,success);});
   const app=await gateway({sites:[site('first',first),site('backup',backup)],groups:[group(['first','backup'])]});
-  const response=await app.request();assert.equal(response.status,200);await response.json();assert.equal(firstCalls,1);assert.equal(backupCalls,1);assert.equal(app.state().runtime.sites.first.failures,1);
+  const response=await app.request();assert.equal(response.status,200);await response.json();assert.equal(firstCalls,2);assert.equal(backupCalls,1);assert.equal(app.state().runtime.sites.first.failures,2);
  }
  let invalidFirstCalls=0,invalidBackupCalls=0;
  const invalid=await mock((req,res)=>{invalidFirstCalls++;reply(res,400,{error:{message:'bad request'}});});
@@ -106,18 +106,18 @@ test('显式配置400时可切换同组其他模型', async () => fixture(async 
   const app=await gateway({sites,groups:[g]});
   const response=await app.request();
   assert.equal(response.status,200); await response.json();
-  assert.deepEqual(seen,['a:upstream-model','b:upstream-model','c:upstream-model','d:upstream-model','c:secondary']);
+  assert.deepEqual(seen,['a:upstream-model','a:upstream-model','b:upstream-model','b:upstream-model','c:upstream-model','c:upstream-model','d:upstream-model','d:upstream-model','c:secondary']);
 }));
 
 test('Route exhaustion is 503; a non-retryable upstream 400 remains explicit', async () => fixture(async ({mock,gateway})=>{
  let calls=0;
  const upstream=await mock((req,res)=>{calls++;reply(res,400,{error:{message:'provider rejected request'}});});
  const app=await gateway({sites:[site('a',upstream,{retryStatuses:[400],cooldownMs:0})],groups:[group(['a'])]});
- let response=await app.request();assert.equal(response.status,503);let result=await response.json();assert.equal(result.error.type,'route_pool_unavailable');assert.equal(result.error.last_upstream_status,400);assert.equal(calls,1);
+ let response=await app.request();assert.equal(response.status,503);let result=await response.json();assert.equal(result.error.type,'route_pool_unavailable');assert.equal(result.error.last_upstream_status,400);assert.equal(calls,2);
  const config=app.state().config;config.sites[0].retryStatuses=[];await app.save(config);
- response=await app.request();assert.equal(response.status,400);result=await response.json();assert.equal(result.error.type,'upstream_rejected');assert.equal(calls,2);
+ response=await app.request();assert.equal(response.status,400);result=await response.json();assert.equal(result.error.type,'upstream_rejected');assert.equal(calls,3);
  config.sites[0].enabled=false;await app.save(config);
- response=await app.request();assert.equal(response.status,503);result=await response.json();assert.equal(result.error.type,'route_pool_unavailable');assert.equal(calls,2);
+ response=await app.request();assert.equal(response.status,503);result=await response.json();assert.equal(result.error.type,'route_pool_unavailable');assert.equal(calls,3);
 }));
 
 
@@ -129,11 +129,11 @@ test('Responses: 503 按候选顺序切换，映射模型并保留工具及参�
   const input={model:'pool',input:[{role:'user',content:'Hello'}],tools:[{type:'function',name:'local_test',description:'A test',parameters:{type:'object',properties:{value:{type:'string'}}}}],tool_choice:'auto',parallel_tool_calls:false,reasoning:{effort:'high'},max_output_tokens:99,metadata:{local:'kept'}};
   const response=await app.request(input);
   assert.equal(response.status,200); assert.deepEqual(await response.json(),success);
-  assert.deepEqual(attempts,['first','second']);
+  assert.deepEqual(attempts,['first','first','second']);
   assert.deepEqual(received.body,{...input,model:'upstream-model'});
   assert.equal(received.headers.authorization,'Bearer fake-local-key');
   assert.equal(received.headers.origin,undefined);
-  assert.deepEqual(app.state().runtime.logs[0].attempts.map(a=>a.status),[503,200]);
+  assert.deepEqual(app.state().runtime.logs[0].attempts.map(a=>a.status),[503,503,200]);
 }));
 
 test('SSE: 完整流逐字节透传，不访问备用站', async () => fixture(async ({mock,gateway}) => {
@@ -164,6 +164,7 @@ test('SSE: 已输出后断流，结束请求且绝不重发备用站', async () 
   assert.equal(backupCalls,0);
   for(let i=0;i<50 && !app.state().runtime.logs.length;i++) await new Promise(resolve=>setTimeout(resolve,2));
   assert.equal(app.state().runtime.logs[0].ok,false);
+   assert.equal(app.state().runtime.logs[0].attempts.length,1);
   assert.equal(app.state().runtime.sites.first.failures,1);
   const retried=await app.request();
   assert.equal(retried.status,200); await retried.json();
@@ -243,7 +244,7 @@ test('冷却: 首站 503 后后续请求跳过它', async () => fixture(async ({
   const second=await mock((req,res) => {secondCalls++; reply(res,200,success);});
   const app=await gateway({sites:[site('first',first,{cooldownMs:60000}),site('second',second)],groups:[group(['first','second'])]});
   for(let i=0;i<2;i++) {const response=await app.request(); assert.equal(response.status,200); await response.json();}
-  assert.equal(firstCalls,1); assert.equal(secondCalls,2);
+  assert.equal(firstCalls,2); assert.equal(secondCalls,2);
   const skipped=app.state().runtime.logs[0].attempts[0];
   assert.equal(skipped.skipped,true); assert.match(skipped.reason,/冷却/);
 }));

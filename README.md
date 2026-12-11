@@ -12,7 +12,7 @@ A lightweight, local-first OpenAI-compatible gateway that puts multiple upstream
 
 - **One alias, multiple upstreams:** route a local model name (for example, `gpt`) to Responses or Chat Completions endpoints. Candidates can map to different upstream model IDs and compete in one weighted pool.
 - **Adaptive routing:** score each site/model using up to 50 attributable outcomes, success/failure, time-to-first-token (TTFT), and total latency. Samples use a one-hour half-life and persist locally across restarts. Higher scores receive higher base selection probability.
-- **Serial failover:** only one upstream request is active at a time. Network errors and configured HTTP statuses can move the request to another candidate; default retry statuses for newly added sites are 401, 403, 408, 429, 500, 502, 503, and 504. An upstream may have processed a failed request before the gateway retries, so additional charges are possible.
+- **Serial failover:** only one upstream request is active at a time. Network errors and configured HTTP statuses first retry the same site/model once, then move to another candidate after two failures; default retry statuses for newly added sites are 401, 403, 408, 429, 500, 502, 503, and 504. An upstream may have processed a failed request before the gateway retries, so additional charges are possible.
 - **No retry after output starts:** once an SSE response is committed to the client, a later stream interruption is not replayed to another provider. This avoids accidentally repeating agent tool actions.
 - **SSE and tool-call passthrough:** forwards Responses and Chat Completions in their original protocols. Responses function calls receive structural completeness checks; the gateway does not translate protocols or validate tool-specific business schemas.
 - **Optional Responses continuation:** for enabled sites, long complete histories can be summarized before common turn limits. Summaries are lossy, kept in memory, and consume upstream requests.
@@ -205,7 +205,7 @@ curl http://127.0.0.1:43127/v1/responses \
 
 1. 每轮首请求按各候选站点/模型的分数做加权随机排序；同一轮后续工具步骤优先复用该站点和模型。原线路停用、冷却、并发/RPM受限或请求失败时，按既有策略尝试备用；备用成功后本轮继续复用它。新一轮重新按权重选择。
 2. 同轮识别要求稳定会话标识（`prompt_cache_key`、`session_id`、`x-session-id` 或 `x-session-affinity`）。优先使用客户端的 `x-route-pool-turn-id`，否则按完整历史中有效用户消息数量及末条用户内容的哈希识别，忽略纯系统提醒。客户端只传增量输入时应显式提供轮次头；无法识别时仍按请求选路。不透明响应句柄继续只发绑定站点。
-3. 绑定只在受限内存缓存中保存哈希与线路，闲置4小时过期、重启清除；输出提交后仍不重发。首个候选失败时，只有该站重试策略允许该状态，才尝试下一候选。
+3. 绑定只在受限内存缓存中保存哈希与线路，闲置4小时过期、重启清除；输出提交后仍不重发。同一候选遇到可重试HTTP错误、连接或首输出超时等上游故障时，先在相同站点/模型重试一次，连续两次失败才尝试下一候选；每次尝试独立计时和计入统计，仍受并发/RPM限制。非重试HTTP拒绝立即停止；本地凭据或配置错误不重复尝试。
 4. 站点/模型最多保留最近 50 条可归因结果，成功与失败样本按 1 小时半衰期衰减。成功率和速度共同影响分数：
 
 ```text
