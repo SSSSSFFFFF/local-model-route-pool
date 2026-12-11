@@ -1,6 +1,124 @@
+# Local Model Route Pool
+
+[English](#english) | [简体中文](#简体中文)
+
+<a id="english"></a>
+
+A lightweight, local-first OpenAI-compatible gateway that puts multiple upstream model endpoints behind one `127.0.0.1` API. It selects candidates from a shared adaptive pool, retries serially before output is committed, and includes an optional Responses session-continuation helper and a local usage dashboard.
+
+**Designed for personal local use. Do not expose it to the public internet.**
+
+## Features
+
+- **One alias, multiple upstreams:** route a local model name (for example, `gpt`) to Responses or Chat Completions endpoints. Candidates can map to different upstream model IDs and compete in one weighted pool.
+- **Adaptive routing:** score each site/model using up to 50 attributable outcomes, success/failure, time-to-first-token (TTFT), and total latency. Samples use a one-hour half-life and persist locally across restarts. Higher scores receive higher base selection probability.
+- **Serial failover:** only one upstream request is active at a time. Network errors and configured HTTP statuses can move the request to another candidate; default retry statuses for newly added sites are 401, 403, 408, 429, 500, 502, 503, and 504. An upstream may have processed a failed request before the gateway retries, so additional charges are possible.
+- **No retry after output starts:** once an SSE response is committed to the client, a later stream interruption is not replayed to another provider. This avoids accidentally repeating agent tool actions.
+- **SSE and tool-call passthrough:** forwards Responses and Chat Completions in their original protocols. Responses function calls receive structural completeness checks; the gateway does not translate protocols or validate tool-specific business schemas.
+- **Optional Responses continuation:** for enabled sites, long complete histories can be summarized before common turn limits. Summaries are lossy, kept in memory, and consume upstream requests.
+- **Local dashboard and metrics:** manage sites and route groups; inspect calls, failures, cancellations, token usage, TTFT, latency, TPS, and adaptive scores.
+- **Privacy-minded local metadata:** prompts and response bodies are not written to metrics or adaptive-score files. Credentials are resolved from environment variables or DSH credential references rather than stored in the route configuration.
+
+## Requirements
+
+- Node.js 22 or later
+- Windows: `start.cmd`; other platforms: `npm start`
+- One runtime dependency (`yaml`); no database or frontend framework
+
+There is no Docker image or packaged single-file executable at this time.
+
+## Install and run
+
+```bash
+git clone https://github.com/SSSSSFFFFF/local-model-route-pool.git
+cd local-model-route-pool
+npm install --ignore-scripts
+npm start
+```
+
+The dashboard is served at `http://127.0.0.1:43127/`; the API base URL is `http://127.0.0.1:43127/v1`. Set `MODEL_POOL_PORT` before startup to use another port. Windows users can double-click `start.cmd`.
+
+On first run, add sites and route groups in the dashboard, or copy and edit [`config.example.json`](config.example.json) **before starting the server for the first time**. The example uses placeholder endpoints and is for the Responses protocol. The application does not load a root-level `.env` file. Set the referenced environment variables in the same shell/process that starts the server, or use supported DSH credential references. Configuration is stored outside the repository:
+
+- Windows: `%LOCALAPPDATA%\\ModelRoutePool\\config.json`
+- macOS/Linux: `~/.local/share/ModelRoutePool/config.json`
+
+Run the local mock-upstream test suite with:
+
+```bash
+npm test
+```
+
+## Connect a client
+
+Configure an OpenAI-compatible client with:
+
+- **Base URL:** `http://127.0.0.1:43127/v1`
+- **Model:** a route-group alias, such as `gpt`
+- **Protocol:** match the route group's Responses or Chat Completions protocol
+- **API key:** the local forwarding API does not validate this field; if a client requires a non-empty value, use a non-secret placeholder
+
+Example Chat Completions request (create a Chat Completions route group first):
+
+```bash
+curl http://127.0.0.1:43127/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer placeholder" \
+  -d '{"model":"gpt","messages":[{"role":"user","content":"Hello"}],"stream":true}'
+```
+
+Example Responses request:
+
+```bash
+curl http://127.0.0.1:43127/v1/responses \
+  -H "Content-Type: application/json" \
+  -d '{"model":"gpt","input":"Hello","stream":true}'
+```
+
+The `model` field is the local alias. The gateway maps it to the selected candidate's upstream model ID.
+
+## Routing model
+
+For each site/model pair, the gateway retains up to 50 attributable outcomes. Older samples decay with a one-hour half-life. Success reliability and response speed determine a score; the base probability is the candidate score divided by the sum of scores across the route group.
+
+```text
+reliability = (2 + weighted_successes) / (4 + weighted_successes + weighted_failures)
+TTFT_factor = clamp(sqrt(30 seconds / TTFT), 0.4, 2)
+duration_factor = clamp(sqrt(60 seconds / total_duration), 0.4, 2)
+speed = 0.7 * TTFT_factor + 0.3 * duration_factor
+score = clamp(reliability^2 * smoothed_speed, 0.01, 2)
+base_selection_probability = score / sum(all_candidate_scores)
+```
+
+Only attributable upstream network/stream failures and selected HTTP errors (including 401/403, 408, 429, and 5xx by default for new sites) affect site health and cooldown. Client cancellation, local validation failures, and credential-resolution failures before an upstream call do not count as upstream failures. Ordinary 400 responses are not retried by default; structured `session_turn_limit_exceeded` is handled by the continuation logic.
+
+A site timeout is the total timeout for that attempt; the first-output wait defaults to 90 seconds and cannot exceed the site timeout in practice. Tune site timeouts for slow providers. Once output is committed, the gateway never retries that request.
+
+## Session continuation and compatibility limits
+
+Automatic continuation is optional, Responses-only, and enabled per site. It requires complete history to summarize. Opaque handles such as `previous_response_id`, conversation handles, or item references are not randomly routed across providers: a known session is sent only to its bound site; an unknown session is limited to the configured first candidate. Provider-specific handles cannot generally be migrated between vendors.
+
+Summaries are lossy and kept only in memory (up to about 64 sessions / 16 MiB, with four-hour idle expiry); they are cleared when the service restarts. This is not a general-purpose migration layer for private Cursor, Cline, Claude Code, or other agent session state.
+
+## Security and scope
+
+- Binds to `127.0.0.1` by default. **Do not expose it to the internet, a shared host, or a public reverse proxy.** The forwarding API has no user-account system, TLS, or API-key validation; other local processes can call it.
+- The dashboard uses a local HttpOnly/SameSite cookie and validates Host, Origin, and a UI request header. This is not multi-user authentication.
+- Supports OpenAI Responses and OpenAI Chat Completions JSON APIs only. It does not implement native Anthropic Claude Messages or Gemini APIs, or cross-protocol conversion.
+- Chat tool calls are forwarded in their original structure. Responses function calls receive limited structural validation; the gateway does not execute tools or enforce their business schemas.
+- Manual upstream tests, continuation summaries, and retries may consume provider quota. Retry/fallback is not a way to bypass provider authentication, anti-bot controls, or usage limits.
+
+## License
+
+MIT. See [`LICENSE`](LICENSE).
+
+---
+
+<a id="简体中文"></a>
+
 # 本地模型路由池
 
-把多个 OpenAI 兼容上游接到一个本地 API 地址。请求按线路近期健康度与速度加权选择；线路在输出提交前失败时，按站点重试规则串行切换。整个网关只监听本机回环地址，面向个人本地使用，不要公开到互联网。
+把多个 OpenAI 兼容上游接到一个本地 API 地址。请求按线路近期健康度与速度加权选择；线路在输出提交前失败时，按站点重试规则串行切换。整个网关只监听本机回环地址，面向个人本地使用，**不要公开到互联网**。
 
 ## 特性
 
@@ -35,17 +153,17 @@ Windows 可双击根目录的 `start.cmd`；它从 PATH 调用 `node server.mjs`
 npm test
 ```
 
-首次运行后，管理页会自动建立配置；也可先把示例复制到本机数据目录并修改，再首次启动。示例含占位域名，请替换为兼容的上游地址和模型 ID。Windows 默认数据目录是 `%LOCALAPPDATA%\ModelRoutePool\config.json`；macOS/Linux 默认是 `~/.local/share/ModelRoutePool/config.json`。程序不会读取仓库根目录的 `config.json`。如果服务已在运行，请先停止服务再改这个文件；之后也可直接在管理页编辑。
+首次运行后，管理页会自动建立配置；也可先把示例复制到本机数据目录并修改，再首次启动。仓库中的 `config.example.json` 使用 Responses 协议，含占位域名，请替换为兼容的上游地址和模型 ID。环境变量需设置在启动网关的进程中，程序不自动加载 `.env`。Windows 默认数据目录是 `%LOCALAPPDATA%\ModelRoutePool\config.json`；macOS/Linux 默认是 `~/.local/share/ModelRoutePool/config.json`。程序不会读取仓库根目录的 `config.json`。如果服务已在运行，请先停止服务再改这个文件；之后也可直接在管理页编辑。
 
 ```powershell
-# 首次使用；若已有配置，直接去管理页编辑
+# 首次使用；若已有配置，不覆盖已有文件
 $poolConfig = Join-Path $env:LOCALAPPDATA 'ModelRoutePool\config.json'
 New-Item -ItemType Directory -Force (Split-Path $poolConfig) | Out-Null
-if (Test-Path $poolConfig) { throw '已有配置，不覆盖；请使用管理页编辑。' }
+if (Test-Path $poolConfig) { throw '已有配置，请使用管理页编辑。' }
 Copy-Item .\config.example.json $poolConfig
 # 先编辑配置中的占位地址和模型 ID，再设置 Key 并启动
-$env:PROVIDER_A_API_KEY = "填入你的上游 Key"
-$env:PROVIDER_B_API_KEY = "填入你的上游 Key"
+$env:PROVIDER_A_API_KEY = '你的上游 Key'
+$env:PROVIDER_B_API_KEY = '你的上游 Key'
 npm start
 ```
 
@@ -60,19 +178,13 @@ macOS/Linux 可将配置复制到 `~/.local/share/ModelRoutePool/config.json`，
 - 协议：按路由组选择 Responses 或 Chat Completions
 - API Key：本地转发接口不校验该值；若客户端强制要求，可填非秘密占位字符串
 
-随仓库提供的 `config.example.json` 使用 Responses 协议；先替换占位域名和上游模型 ID。环境变量需设置在启动网关的进程中，程序不自动加载 `.env`。同名 DSH 凭据引用存在时优先使用它。
-
 Chat Completions 示例（需先创建 Chat 协议路由组；不能直接用于默认 Responses 示例组）：
 
 ```bash
 curl http://127.0.0.1:43127/v1/chat/completions \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer placeholder" \
-  -d '{
-    "model": "gpt",
-    "messages": [{"role": "user", "content": "你好"}],
-    "stream": true
-  }'
+  -d '{"model":"gpt","messages":[{"role":"user","content":"你好"}],"stream":true}'
 ```
 
 Responses 示例：
