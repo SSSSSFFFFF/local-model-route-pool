@@ -79,6 +79,10 @@ The `model` field is the local alias. The gateway maps it to the selected candid
 
 ## Routing model
 
+The first request in a turn selects by adaptive weight. Later tool steps in that turn reuse the same site/model unless it is unavailable or fails under the existing retry rules; a successful backup becomes the turn's route. A new turn samples by weight again. Output already committed is never replayed.
+
+Turn affinity requires a stable session identifier (`prompt_cache_key`, `session_id`, `x-session-id`, or `x-session-affinity`). The gateway uses `x-route-pool-turn-id` when supplied, otherwise a fingerprint of the meaningful user-message count and latest user content in full history, ignoring pure system reminders. Incremental clients should supply an explicit turn header. Unidentifiable requests retain per-request routing; opaque provider handles retain their stricter original-site binding. Only hashes and route IDs are cached in bounded memory, expire after four idle hours, and clear on restart.
+
 For each site/model pair, the gateway retains up to 50 attributable outcomes. Older samples decay with a one-hour half-life. Success reliability and response speed determine a score; the base probability is the candidate score divided by the sum of scores across the route group.
 
 ```text
@@ -199,9 +203,10 @@ curl http://127.0.0.1:43127/v1/responses \
 
 ## 选路方式
 
-1. 按各候选站点/模型的分数做加权随机排序。
-2. 首个候选请求失败时，只有该站的重试策略允许该状态，才尝试下一个候选；当前请求每次只存在一个活动上游调用。
-3. 站点/模型最多保留最近 50 条可归因结果，成功与失败样本按 1 小时半衰期衰减。成功率和速度共同影响分数：
+1. 每轮首请求按各候选站点/模型的分数做加权随机排序；同一轮后续工具步骤优先复用该站点和模型。原线路停用、冷却、并发/RPM受限或请求失败时，按既有策略尝试备用；备用成功后本轮继续复用它。新一轮重新按权重选择。
+2. 同轮识别要求稳定会话标识（`prompt_cache_key`、`session_id`、`x-session-id` 或 `x-session-affinity`）。优先使用客户端的 `x-route-pool-turn-id`，否则按完整历史中有效用户消息数量及末条用户内容的哈希识别，忽略纯系统提醒。客户端只传增量输入时应显式提供轮次头；无法识别时仍按请求选路。不透明响应句柄继续只发绑定站点。
+3. 绑定只在受限内存缓存中保存哈希与线路，闲置4小时过期、重启清除；输出提交后仍不重发。首个候选失败时，只有该站重试策略允许该状态，才尝试下一候选。
+4. 站点/模型最多保留最近 50 条可归因结果，成功与失败样本按 1 小时半衰期衰减。成功率和速度共同影响分数：
 
 ```text
 可靠度 = (2 + 加权成功数) / (4 + 加权成功数 + 加权失败数)

@@ -8,7 +8,7 @@ if(target===root||!target.startsWith(root+path.sep))throw new Error('Release tar
 try{await access(target);throw new Error(`Release target already exists: ${target}`);}catch(error){if(error.code!=='ENOENT')throw error;}
 const files=[
  '.gitignore','LICENSE','README.md','package.json','package-lock.json','config.example.json','start.cmd',
- 'server.mjs','adaptive.mjs','continuation.mjs','dsh-import.mjs','metrics.mjs',
+ 'server.mjs','adaptive.mjs','turn-routing.mjs','turn-routing.test.mjs','continuation.mjs','dsh-import.mjs','metrics.mjs',
  'public/index.html','public/app.js','public/style.css','scripts/prepare-release.mjs',
  'adaptive-route.test.mjs','adaptive.test.mjs','continuation.test.mjs','first-output-timeout.test.mjs','gateway.test.mjs','metrics.test.mjs',
 ];
