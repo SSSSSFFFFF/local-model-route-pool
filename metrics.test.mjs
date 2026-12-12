@@ -99,12 +99,12 @@ const site=(id,baseURL,extra={})=>({id,name:id,baseURL,protocol:'responses',mode
 const group=candidates=>({id:'g',name:'g',alias:'pool',candidates:candidates.map(siteId=>({siteId,model:'m'}))});
 const json=(res,status,value)=>{res.writeHead(status,{'content-type':'application/json'});res.end(JSON.stringify(value));};
 
-test('API counts real relay/test fetches, skips cooling candidates, enforces auth and days',()=>integration(async({mock,gateway})=>{
+test('API counts real relay/test fetches, skips RPM-limited candidates, enforces auth and days',()=>integration(async({mock,gateway})=>{
   let calls=0;const first=await mock((req,res)=>{calls++;json(res,503,{error:{message:'busy'}});});
   const second=await mock((req,res)=>{calls++;json(res,200,{output:[],usage:{input_tokens:9,output_tokens:3,input_tokens_details:{cached_tokens:2}}});});
-  const app=await gateway({sites:[site('a',first,{cooldownMs:60000}),site('b',second)],groups:[group(['a','b'])]});
+  const app=await gateway({sites:[site('a',first,{rpm:2}),site('b',second)],groups:[group(['a','b'])]});
   await (await app.request()).json();await (await app.request()).json();await app.testSite(app.state().config.sites[1],'m');await app.flushMetrics();
-  const metrics=await app.metrics(1);assert.equal(calls,4);assert.equal(metrics.summary.calls,4);assert.equal(metrics.summary.errors,1);assert.equal(metrics.summary.successes,3);assert.equal(metrics.summary.errorRate,0.25);assert.equal(metrics.summary.outputTokens,9);assert.equal(metrics.rows.find(r=>r.kind==='test').calls,1);
+  const metrics=await app.metrics(1);assert.equal(calls,5);assert.equal(metrics.summary.calls,5);assert.equal(metrics.summary.errors,2);assert.equal(metrics.summary.successes,3);assert.equal(metrics.summary.errorRate,0.4);assert.equal(metrics.summary.outputTokens,9);assert.equal(metrics.rows.find(r=>r.kind==='test').calls,1);
   assert.equal((await fetch(app.base+'/api/metrics')).status,401);
   assert.equal((await fetch(app.base+'/api/metrics?days=2',{headers:{authorization:'Bearer test','x-route-pool-ui':'1'}})).status,400);
 }));
@@ -131,7 +131,7 @@ test('gateway tool validation failure is an error, never a successful metrics sa
   const upstream=await mock((req,res)=>{res.writeHead(200,{'content-type':'text/event-stream'});res.end(event({type:'response.completed',response:{output:[{type:'function_call',id:'f',call_id:'c',name:'read',arguments:'invalid'}],usage:{input_tokens:2,output_tokens:1}}}));});
   const app=await gateway({sites:[site('a',upstream)],groups:[group(['a'])]});
   const response=await app.request({stream:true});assert.equal(response.status,503);await response.text();
-  const result=await app.metrics(1);assert.equal(result.summary.calls,1);assert.equal(result.summary.errors,1);assert.equal(result.summary.successes,0);
+  const result=await app.metrics(1);assert.equal(result.summary.calls,2);assert.equal(result.summary.errors,2);assert.equal(result.summary.successes,0);
 }));
 
 test('invalid summary JSON is an error and prevents a phantom relay retry',()=>integration(async({mock,gateway})=>{

@@ -112,7 +112,7 @@ export async function importDshSites() {
       sourceProviderId: id, baseURL: config.baseURL, protocol, enabled: true,
       models: [...new Set(models)],
       credentialRef: typeof config.apiKeyEnv === 'string' ? config.apiKeyEnv : '',
-      headers: {}, timeoutMs: 60000, firstOutputTimeoutMs: 90000, maxConcurrency: 10, rpm: 0, cooldownMs: 30000,
+      headers: {}, timeoutMs: 60000, firstOutputTimeoutMs: 90000, maxConcurrency: 10, rpm: 0,
       retryStatuses: [...DEFAULT_RETRY_STATUSES], bodyOverrides: {},
     });
   }

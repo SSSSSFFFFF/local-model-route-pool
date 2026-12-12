@@ -147,9 +147,10 @@ test('SSE: 完整流逐字节透传，不访问备用站', async () => fixture(a
   assert.equal(await response.text(),events); assert.equal(backupCalls,0);
 }));
 
-test('SSE: 已输出后断流，结束请求且绝不重发备用站', async () => fixture(async ({mock,gateway}) => {
-  let backupCalls=0;
+test('SSE: 已输出后断流不重发，后续请求可立即回到恢复的原站', async () => fixture(async ({mock,gateway}) => {
+  let backupCalls=0,recovered=false;
   const first=await mock((req,res) => {
+    if(recovered)return reply(res,200,success);
     res.writeHead(200,{'content-type':'text/event-stream'});
     res.write('event: response.output_text.delta\ndata: {"delta":"started"}\n\n');
     const timer=setTimeout(()=>res.destroy(),40);
@@ -166,18 +167,19 @@ test('SSE: 已输出后断流，结束请求且绝不重发备用站', async () 
   assert.equal(app.state().runtime.logs[0].ok,false);
    assert.equal(app.state().runtime.logs[0].attempts.length,1);
   assert.equal(app.state().runtime.sites.first.failures,1);
-  const retried=await app.request();
+  recovered=true;const retried=await app.request();
   assert.equal(retried.status,200); await retried.json();
-  assert.equal(backupCalls,1);
-  assert.match(app.state().runtime.logs[0].attempts[0].reason,/冷却/);
+  assert.equal(backupCalls,0);
+  assert.deepEqual(app.state().runtime.logs[0].attempts.map(a=>[a.siteId,a.status]),[['first',200]]);
 }));
 
-test('SSE: 工具调用未完成或参数损坏时记失败，下一请求换站', async () => fixture(async ({mock,gateway}) => {
+test('SSE: 工具调用未完成或参数损坏时记失败，下一请求可立即重试原站', async () => fixture(async ({mock,gateway}) => {
   for(const ending of ['missing','invalid','unfinished-status','final-invalid']) {
-    let backupCalls=0;
+    let backupCalls=0,recovered=false;
     const item={id:'fc_test',type:'function_call',call_id:'call_test',name:'write',arguments:'',status:'in_progress'};
     const event=value=>`data: ${JSON.stringify(value)}\n\n`;
     const first=await mock((req,res)=>{
+      if(recovered)return reply(res,200,success);
       res.writeHead(200,{'content-type':'text/event-stream'});
       res.write(event({type:'response.output_item.added',output_index:0,item}));
       setTimeout(()=>{
@@ -197,9 +199,9 @@ test('SSE: 工具调用未完成或参数损坏时记失败，下一请求换站
     const state=app.state().runtime;
     assert.equal(backupCalls,0);assert.equal(state.logs[0].ok,false);
     assert.match(state.logs[0].attempts[0].reason,/工具调用.*未重发/);
-    assert.equal(state.sites.a.failures,1);assert.ok(state.sites.a.coolUntil>Date.now());
-    const retried=await app.request();assert.equal(retried.status,200);await retried.json();
-    assert.equal(backupCalls,1);assert.equal(app.state().runtime.logs[0].attempts[0].skipped,true);
+    assert.equal(state.sites.a.failures,1);assert.equal(state.sites.a.coolUntil,undefined);
+    recovered=true;const retried=await app.request();assert.equal(retried.status,200);await retried.json();
+    assert.equal(backupCalls,0);assert.deepEqual(app.state().runtime.logs[0].attempts.map(a=>[a.siteId,a.status]),[['a',200]]);
   }
 }));
 
@@ -238,15 +240,16 @@ test('请求体: 接受超过旧16MiB限制的长上下文请求', async () => f
   assert.equal(response.status,200);await response.json();assert.ok(receivedBytes>16*1024*1024);
 }));
 
-test('冷却: 首站 503 后后续请求跳过它', async () => fixture(async ({mock,gateway}) => {
+test('失败不冻结: 即使旧配置有冷却，后续请求仍立即尝试原站', async () => fixture(async ({mock,gateway}) => {
   let firstCalls=0; let secondCalls=0;
   const first=await mock((req,res) => {firstCalls++; reply(res,503,{error:{message:'busy'}});});
   const second=await mock((req,res) => {secondCalls++; reply(res,200,success);});
   const app=await gateway({sites:[site('first',first,{cooldownMs:60000}),site('second',second)],groups:[group(['first','second'])]});
   for(let i=0;i<2;i++) {const response=await app.request(); assert.equal(response.status,200); await response.json();}
-  assert.equal(firstCalls,2); assert.equal(secondCalls,2);
-  const skipped=app.state().runtime.logs[0].attempts[0];
-  assert.equal(skipped.skipped,true); assert.match(skipped.reason,/冷却/);
+  assert.equal(firstCalls,4); assert.equal(secondCalls,2);
+  assert.deepEqual(app.state().runtime.logs[0].attempts.map(a=>[a.siteId,a.status]),[['first',503],['first',503],['second',200]]);
+  assert.equal(app.state().config.sites[0].cooldownMs,undefined);
+  assert.equal(app.state().runtime.sites.first.coolUntil,undefined);
 }));
 
 test('RPM: 达到站点上限后直接使用备用站', async () => fixture(async ({mock,gateway}) => {

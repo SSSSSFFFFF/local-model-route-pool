@@ -85,7 +85,7 @@ test('首次HTTP失败原站重试成功，同轮保持且不调用备用',async
  const app=await make(config,()=>random),body={prompt_cache_key:'s',input:[{role:'user',content:'q'}]};
  let r=await call(app,body);assert.equal(r.status,200);await r.json();random=.999;
  r=await call(app,body);assert.equal(r.status,200);await r.json();assert.deepEqual(calls,['a','a','a']);
- assert.equal(app.state().runtime.sites.a.coolUntil,0);
+ assert.equal(app.state().runtime.sites.a.coolUntil,undefined);
  assert.equal(app.state().routing.retry.attemptsPerRoute,2);
 }));
 

@@ -16,7 +16,6 @@
       "autoContinue": false,
       "maxConcurrency": 10,
       "rpm": 0,
-      "cooldownMs": 30000,
       "retryStatuses": [401, 403, 408, 429, 500, 502, 503, 504]
     },
     {
@@ -35,7 +34,6 @@
       "autoContinue": false,
       "maxConcurrency": 10,
       "rpm": 0,
-      "cooldownMs": 30000,
       "retryStatuses": [401, 403, 408, 429, 500, 502, 503, 504]
     }
   ],

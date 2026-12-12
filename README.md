@@ -94,7 +94,7 @@ score = clamp(reliability^2 * smoothed_speed, 0.01, 2)
 base_selection_probability = score / sum(all_candidate_scores)
 ```
 
-Only attributable upstream network/stream failures and selected HTTP errors (including 401/403, 408, 429, and 5xx by default for new sites) affect site health and cooldown. Client cancellation, local validation failures, and credential-resolution failures before an upstream call do not count as upstream failures. Ordinary 400 responses are not retried by default; structured `session_turn_limit_exceeded` is handled by the continuation logic.
+Only attributable upstream network/stream failures and selected HTTP errors (including 401/403, 408, 429, and 5xx by default for new sites) affect site health. Failed routes remain immediately eligible for later requests; no failure freeze or cooldown delay is applied. Legacy `cooldownMs` values are ignored and removed on the next configuration save. Client cancellation, local validation failures, and credential-resolution failures before an upstream call do not count as upstream failures. Ordinary 400 responses are not retried by default; structured `session_turn_limit_exceeded` is handled by the continuation logic.
 
 Set `firstOutputTimeoutMs` per site in the dashboard (default: 90 seconds). A shorter value, such as 30–60 seconds for slow or unstable endpoints, moves an uncommitted stream to the next candidate sooner. The effective wait is bounded by the site's total `timeoutMs`; total request duration still uses that separate limit. Once output is committed, the gateway never retries that request.
 
@@ -203,7 +203,7 @@ curl http://127.0.0.1:43127/v1/responses \
 
 ## 选路方式
 
-1. 每轮首请求按各候选站点/模型的分数做加权随机排序；同一轮后续工具步骤优先复用该站点和模型。原线路停用、冷却、并发/RPM受限或请求失败时，按既有策略尝试备用；备用成功后本轮继续复用它。新一轮重新按权重选择。
+1. 每轮首请求按各候选站点/模型的分数做加权随机排序；同一轮后续工具步骤优先复用该站点和模型。原线路停用、并发/RPM受限或请求失败时，按既有策略尝试备用；备用成功后本轮继续复用它。新一轮重新按权重选择。
 2. 同轮识别要求稳定会话标识（`prompt_cache_key`、`session_id`、`x-session-id` 或 `x-session-affinity`）。优先使用客户端的 `x-route-pool-turn-id`，否则按完整历史中有效用户消息数量及末条用户内容的哈希识别，忽略纯系统提醒。客户端只传增量输入时应显式提供轮次头；无法识别时仍按请求选路。不透明响应句柄继续只发绑定站点。
 3. 绑定只在受限内存缓存中保存哈希与线路，闲置4小时过期、重启清除；输出提交后仍不重发。同一候选遇到可重试HTTP错误、连接或首输出超时等上游故障时，先在相同站点/模型重试一次，连续两次失败才尝试下一候选；每次尝试独立计时和计入统计，仍受并发/RPM限制。非重试HTTP拒绝立即停止；本地凭据或配置错误不重复尝试。
 4. 站点/模型最多保留最近 50 条可归因结果，成功与失败样本按 1 小时半衰期衰减。成功率和速度共同影响分数：
@@ -217,7 +217,7 @@ TTFT 因子 = clamp(sqrt(30 秒 / TTFT), 0.4, 2)
 选择概率 = 候选分数 / 全候选分数总和
 ```
 
-只有上游可归因的网络/流错误、401/403认证或权限拒绝、408、429、5xx 等结果会降低健康权重并触发冷却。客户端取消、凭据解析失败和本地接续校验拒绝不会误算成上游故障。普通400默认不重试；结构化 `session_turn_limit_exceeded` 由接续逻辑单独处理。未满50条样本时使用中性先验。
+只有上游可归因的网络/流错误、401/403认证或权限拒绝、408、429、5xx 等结果会降低健康权重。失败后不冻结、不设冷却等待，后续请求仍可立即选择该线路；旧 `cooldownMs` 值会被忽略，并在下次保存配置时移除。客户端取消、凭据解析失败和本地接续校验拒绝不会误算成上游故障。普通400默认不重试；结构化 `session_turn_limit_exceeded` 由接续逻辑单独处理。未满50条样本时使用中性先验。
 
 管理页可逐站设置 `firstOutputTimeoutMs`（首输出等待，缺省90秒）。对慢或不稳定站可设30～60秒，尚未提交响应时更早换备用。实际首输出等待不超过该站整次请求的 `timeoutMs`；两项设置分别限制首输出和总时长。输出提交后仍不重发。摘要失败记录包含上游HTTP状态以便排查。
 

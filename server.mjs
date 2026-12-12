@@ -43,7 +43,7 @@ export function validateConfig(input) {
     const statuses=(s.retryStatuses || [401,403,408,429,500,502,503,504]).map(n=>int(n,500,400,599));
     return {id,name:text(s.name)||id,baseURL:url.href.replace(/\/$/,''),protocol:s.protocol,enabled:s.enabled!==false,models,
       credentialRef:text(s.credentialRef || ''),sourceProviderId:text(s.sourceProviderId || ''),headers,bodyOverrides,
-      timeoutMs:int(s.timeoutMs,60000,1000,300000),firstOutputTimeoutMs:int(s.firstOutputTimeoutMs,90000,1000,300000),autoContinue:s.autoContinue===true,maxConcurrency:int(s.maxConcurrency,10,1,64),rpm:int(s.rpm,0,0,100000),cooldownMs:int(s.cooldownMs,30000,0,3600000),retryStatuses:statuses};
+      timeoutMs:int(s.timeoutMs,60000,1000,300000),firstOutputTimeoutMs:int(s.firstOutputTimeoutMs,90000,1000,300000),autoContinue:s.autoContinue===true,maxConcurrency:int(s.maxConcurrency,10,1,64),rpm:int(s.rpm,0,0,100000),retryStatuses:statuses};
   });
   const aliases=new Set(); const gids=new Set();
   const groups=input.groups.map(g=>{
@@ -134,17 +134,16 @@ export async function createApp({dataDir=defaultDataDir,authResolver=resolveSite
   const adaptive=createAdaptiveRouter({random:adaptiveRandom,windowSize:50,persistenceFile:path.join(dataDir,'adaptive.json')});
   await adaptive.ready();
   const metrics=await createMetrics({dataDir});
-  const runtimeFor=id=>{if(!states.has(id)) states.set(id,{active:0,requests:[],coolUntil:0,lastTest:null,successes:0,failures:0}); return states.get(id);};
+  const runtimeFor=id=>{if(!states.has(id)) states.set(id,{active:0,requests:[],lastTest:null,successes:0,failures:0}); return states.get(id);};
   const record=row=>{logs.unshift({time:new Date().toISOString(),...row}); if(logs.length>1000) logs.pop();};
-  const state=()=>({config,runtime:{sites:Object.fromEntries([...states].map(([id,s])=>[id,{active:s.active,coolUntil:s.coolUntil,lastTest:s.lastTest,successes:s.successes,failures:s.failures}])),logs},routing:{turnAffinity:{enabled:true,version:1},retry:{attemptsPerRoute:2},adaptive:adaptive.snapshot(config.groups.flatMap(g=>g.candidates)),persistenceError:adaptive.persistenceError},connection:{baseURL:`http://127.0.0.1:${server.address()?.port || 43127}/v1`,credentialConfigured:false}});
+  const state=()=>({config,runtime:{sites:Object.fromEntries([...states].map(([id,s])=>[id,{active:s.active,lastTest:s.lastTest,successes:s.successes,failures:s.failures}])),logs},routing:{turnAffinity:{enabled:true,version:1},retry:{attemptsPerRoute:2},adaptive:adaptive.snapshot(config.groups.flatMap(g=>g.candidates)),persistenceError:adaptive.persistenceError},connection:{baseURL:`http://127.0.0.1:${server.address()?.port || 43127}/v1`,credentialConfigured:false}});
   async function save(next) {
     const checked=validateConfig(next);
     const task=saving.catch(()=>{}).then(async()=>{await mkdir(dataDir,{recursive:true}); const tmp=configFile+'.tmp'; await writeFile(tmp,JSON.stringify(checked,null,2),'utf8'); await rename(tmp,configFile); config=checked;}); saving=task; await task;
   }
-  function acquire(site,{manual=false,ignoreCooldown=false}={}) {
+  function acquire(site) {
     const s=runtimeFor(site.id); const now=Date.now(); s.requests=s.requests.filter(t=>now-t<60000);
     if(!site.enabled) return {error:'站点已停用'};
-    if(!manual && !ignoreCooldown && s.coolUntil>now) return {error:'失败冷却中'};
     if(s.active>=site.maxConcurrency) return {error:'已达到并发上限'};
     if(site.rpm && s.requests.length>=site.rpm) return {error:'已达到每分钟请求上限'};
     s.active++; s.requests.push(now); let released=false;
@@ -166,10 +165,10 @@ export async function createApp({dataDir=defaultDataDir,authResolver=resolveSite
     catch(error){sample.error();if(!signal.aborted || !context.clientSignal?.aborted)error.upstreamFailure=true;throw error;}
   }
   const penalizedStatus=status=>status===401 || status===403 || status===408 || status===429 || status>=500 && status<=599;
-  function failed(site,status) {const s=runtimeFor(site.id); s.failures++; s.coolUntil=Date.now()+site.cooldownMs;}
+  function failed(site) {runtimeFor(site.id).failures++;}
   async function testSite(site,model,clientSignal) {
     if(!site.models.includes(model)) throw new HttpError(400,'该站点未配置此模型');
-    const slot=acquire(site,{manual:true}); if(slot.error) return {ok:false,status:429,latencyMs:0,error:slot.error};
+    const slot=acquire(site); if(slot.error) return {ok:false,status:429,latencyMs:0,error:slot.error};
     const start=Date.now(); let status=0; let response;
     try {
       const signal=AbortSignal.any([AbortSignal.timeout(site.timeoutMs),...(clientSignal?[clientSignal]:[])]);
@@ -178,7 +177,7 @@ export async function createApp({dataDir=defaultDataDir,authResolver=resolveSite
       if(!response.ok) {await response.body?.cancel(); throw new HttpError(status,`上游返回 HTTP ${status}`);}
       const result=await boundedJson(response);
       if(result.error || result.status==='failed' || (site.protocol==='chat'?!Array.isArray(result.choices):!Array.isArray(result.output))) throw new HttpError(502,'上游返回失败或非预期数据');
-      const summary={ok:true,status,latencyMs:Date.now()-start}; runtimeFor(site.id).lastTest=summary; runtimeFor(site.id).coolUntil=0; return summary;
+      const summary={ok:true,status,latencyMs:Date.now()-start}; runtimeFor(site.id).lastTest=summary; return summary;
     } catch(e) {
       metrics.error(response);
       const summary={ok:false,status:e.status || status || 0,latencyMs:Date.now()-start,error:e instanceof HttpError?e.message:'连接失败或请求超时'}; runtimeFor(site.id).lastTest=summary; return summary;
@@ -196,7 +195,6 @@ export async function createApp({dataDir=defaultDataDir,authResolver=resolveSite
     if(group.protocol!==protocol) throw new HttpError(400,`此组使用 ${group.protocol==='responses'?'Responses':'Chat Completions'} 接口`);
     if(body.stream!==undefined && typeof body.stream!=='boolean') throw new HttpError(400,'stream 应为布尔值');
     const clientController=new AbortController(); res.on('close',()=>{if(!res.writableFinished) clientController.abort();});
-    const attemptedSites=new Set();
     const requestId=randomBytes(6).toString('hex'); const attempts=[]; const started=Date.now(); let lastStatus=503,terminalStatus=null;
     const affinity=body.prompt_cache_key || req.headers['session_id'] || req.headers['x-session-id'] || req.headers['x-session-affinity'];
     const sessionKey=adaptive.sessionKey(affinity?`${group.id}\0${protocol}\0${affinity}`:null);
@@ -213,8 +211,7 @@ export async function createApp({dataDir=defaultDataDir,authResolver=resolveSite
       for(let routeAttempt=0;routeAttempt<2;routeAttempt++) {
         if(clientController.signal.aborted)return;
         const site=config.sites.find(s=>s.id===candidate.siteId); if(!site) continue;
-        const slot=acquire(site,{ignoreCooldown:attemptedSites.has(site.id)}); if(slot.error) {attempts.push({siteId:site.id,model:candidate.model,status:0,reason:slot.error,skipped:true}); break;}
-        attemptedSites.add(site.id);
+        const slot=acquire(site); if(slot.error) {attempts.push({siteId:site.id,model:candidate.model,status:0,reason:slot.error,skipped:true}); break;}
         // Reserve before the first await so concurrent calls in this turn see the same route.
         adaptive.pin(turnKey,site.id,candidate.model);
         const stepStart=Date.now(); let upstreamStatus=0; let committed=false; let upstreamStreamError=false; let firstOutputTimedOut=false;let siteTimedOut=false;
@@ -256,7 +253,7 @@ export async function createApp({dataDir=defaultDataDir,authResolver=resolveSite
           if(!response.ok) {
             await response.body?.cancel();
             lastStatus=response.status;
-            const penalize=penalizedStatus(response.status);if(penalize)failed(site,response.status);adaptive.record(site.id,candidate.model,{success:false,latencyMs:Date.now()-stepStart,penalize});if(penalize)adaptive.forget(sessionKey,site.id,candidate.model);
+            const penalize=penalizedStatus(response.status);if(penalize)failed(site);adaptive.record(site.id,candidate.model,{success:false,latencyMs:Date.now()-stepStart,penalize});if(penalize)adaptive.forget(sessionKey,site.id,candidate.model);
             adaptive.forget(turnKey,site.id,candidate.model);
             attempts.push({siteId:site.id,model:candidate.model,status:response.status,latencyMs:Date.now()-stepStart,reason:`HTTP ${response.status}`});
             // Retry rules belong to each site. A non-retryable request failure ends the attempt chain.
@@ -296,7 +293,7 @@ export async function createApp({dataDir=defaultDataDir,authResolver=resolveSite
           metrics.error(response);
           if(clientController.signal.aborted && !upstreamStreamError)return;
           lastStatus=e.status || 502;
-          const penalize=siteTimedOut || firstOutputTimedOut || (e.upstreamHttpStatus!==undefined?penalizedStatus(e.upstreamHttpStatus):!!e.upstreamFailure || receivedUpstream && upstreamStatus<400 && !e.continuation);if(penalize)failed(site,e.upstreamHttpStatus ?? upstreamStatus);adaptive.record(site.id,candidate.model,{success:false,latencyMs:Date.now()-stepStart,penalize});if(penalize)adaptive.forget(sessionKey,site.id,candidate.model);
+          const penalize=siteTimedOut || firstOutputTimedOut || (e.upstreamHttpStatus!==undefined?penalizedStatus(e.upstreamHttpStatus):!!e.upstreamFailure || receivedUpstream && upstreamStatus<400 && !e.continuation);if(penalize)failed(site);adaptive.record(site.id,candidate.model,{success:false,latencyMs:Date.now()-stepStart,penalize});if(penalize)adaptive.forget(sessionKey,site.id,candidate.model);
           adaptive.forget(turnKey,site.id,candidate.model);
           attempts.push({siteId:site.id,model:candidate.model,status:e.status || 0,latencyMs:Date.now()-stepStart,reason:committed?(e instanceof HttpError?`${e.message}，未重发`:'输出中断，未重发'):(e instanceof HttpError || e.continuation?e.message:'连接失败或请求超时')});
           if(committed || res.headersSent) {record({id:requestId,alias:group.alias,ok:false,latencyMs:Date.now()-started,attempts}); if(!res.destroyed)res.destroy(); return;}
