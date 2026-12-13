@@ -12,8 +12,8 @@ A lightweight, local-first OpenAI-compatible gateway that puts multiple upstream
 
 - **One alias, multiple upstreams:** route a local model name (for example, `gpt`) to Responses or Chat Completions endpoints. Candidates can map to different upstream model IDs and compete in one weighted pool.
 - **Adaptive routing:** score each site/model using up to 50 attributable outcomes, success/failure, time-to-first-token (TTFT), and total latency. Samples use a one-hour half-life and persist locally across restarts. Higher scores receive higher base selection probability.
-- **Serial failover:** only one upstream request is active at a time. Network errors and configured HTTP statuses first retry the same site/model once, then move to another candidate after two failures; default retry statuses for newly added sites are 401, 403, 408, 429, 500, 502, 503, and 504. An upstream may have processed a failed request before the gateway retries, so additional charges are possible.
-- **No retry after output starts:** once an SSE response is committed to the client, a later stream interruption is not replayed to another provider. This avoids accidentally repeating agent tool actions.
+- **Serial failover:** only one upstream request is active at a time. Network errors and configured HTTP statuses normally retry the same site/model once before trying a backup. A rate limit can move another site ahead. The default retry statuses for newly added sites are 401, 403, 408, 429, 500, 502, 503, and 504. An upstream may have processed a failed request before the gateway retries, so additional charges are possible.
+- **No retry after output starts:** once actual model output is committed to the client, a later stream interruption is not replayed to another provider. This avoids accidentally repeating agent tool actions.
 - **SSE and tool-call passthrough:** forwards Responses and Chat Completions in their original protocols. Responses function calls receive structural completeness checks; the gateway does not translate protocols or validate tool-specific business schemas.
 - **Optional Responses continuation:** for enabled sites, long complete histories can be summarized before common turn limits. Summaries are lossy, kept in memory, and consume upstream requests.
 - **Local dashboard and metrics:** manage sites and route groups; inspect calls, failures, cancellations, token usage, TTFT, latency, TPS, and adaptive scores.
@@ -95,6 +95,12 @@ base_selection_probability = score / sum(all_candidate_scores)
 ```
 
 Only attributable upstream network/stream failures and selected HTTP errors (including 401/403, 408, 429, and 5xx by default for new sites) affect site health. Failed routes remain immediately eligible for later requests; no failure freeze or cooldown delay is applied. Legacy `cooldownMs` values are ignored and removed on the next configuration save. Client cancellation, local validation failures, and credential-resolution failures before an upstream call do not count as upstream failures. Ordinary 400 responses are not retried by default; structured `session_turn_limit_exceeded` is handled by the continuation logic.
+
+### Server-side retries
+
+Set `retryMinutes` in the group editor (0–60 whole minutes, default 10). Zero disables extended retries and allows up to two attempts per route. Until the first usable output, network failures, timeouts, local capacity limits and configured 408/429/500/502/503/504 errors use per-route delays of 3, 5, 10, 20 and then 30 seconds. A longer `Retry-After` takes precedence. Configured 401/403 retries remain bounded. Repeated calls may incur charges.
+
+While waiting, the gateway sends SSE comments or HTTP 102 every 15 seconds. After the first SSE heartbeat, terminal errors are reported as SSE events. Clients may still time out. Disconnecting cancels waits and upstream work. A live stream keeps its site timeout and is never replayed.
 
 Set `firstOutputTimeoutMs` per site in the dashboard (default: 90 seconds). A shorter value, such as 30–60 seconds for slow or unstable endpoints, moves an uncommitted stream to the next candidate sooner. The effective wait is bounded by the site's total `timeoutMs`; total request duration still uses that separate limit. Once output is committed, the gateway never retries that request.
 
@@ -209,7 +215,7 @@ curl http://127.0.0.1:43127/v1/responses \
 
 1. 每轮首请求按各候选站点/模型的分数做加权随机排序；同一轮后续工具步骤优先复用该站点和模型。原线路停用、并发/RPM受限或请求失败时，按既有策略尝试备用；备用成功后本轮继续复用它。新一轮重新按权重选择。
 2. 同轮识别要求稳定会话标识（`prompt_cache_key`、`session_id`、`x-session-id` 或 `x-session-affinity`）。优先使用客户端的 `x-route-pool-turn-id`，否则按完整历史中有效用户消息数量及末条用户内容的哈希识别，忽略纯系统提醒。客户端只传增量输入时应显式提供轮次头；无法识别时仍按请求选路。不透明响应句柄继续只发绑定站点。
-3. 绑定只在受限内存缓存中保存哈希与线路，闲置4小时过期、重启清除；输出提交后仍不重发。同一候选遇到可重试HTTP错误、连接或首输出超时等上游故障时，先在相同站点/模型重试一次，连续两次失败才尝试下一候选；每次尝试独立计时和计入统计，仍受并发/RPM限制。非重试HTTP拒绝立即停止；本地凭据或配置错误不重复尝试。
+3. 绑定只在受限内存缓存中保存哈希与线路，闲置4小时过期、重启清除；输出提交后仍不重发。同一候选遇到可重试HTTP错误、连接或首输出超时等上游故障时，通常先在原站重试一次，再尝试同组备用。遇到限流等待或本地并发已满时可先用其他站点。每次尝试独立计时和计入统计，仍受并发/RPM限制。非重试HTTP拒绝立即停止；本地凭据或配置错误不重复尝试。
 4. 站点/模型最多保留最近 50 条可归因结果，成功与失败样本按 1 小时半衰期衰减。成功率和速度共同影响分数：
 
 ```text
@@ -222,6 +228,13 @@ TTFT 因子 = clamp(sqrt(30 秒 / TTFT), 0.4, 2)
 ```
 
 只有上游可归因的网络/流错误、401/403认证或权限拒绝、408、429、5xx 等结果会降低健康权重。失败后不冻结、不设冷却等待，后续请求仍可立即选择该线路；旧 `cooldownMs` 值会被忽略，并在下次保存配置时移除。客户端取消、凭据解析失败和本地接续校验拒绝不会误算成上游故障。普通400默认不重试；结构化 `session_turn_limit_exceeded` 由接续逻辑单独处理。未满50条样本时使用中性先验。
+
+### 服务端自动重试
+
+在「路由分组 → 编辑路由分组」设置「自动重试时限（分钟）」即可调整每组的 `retryMinutes`。默认 10 分钟，可填 0–60 的整数。填 0 关闭持续等待，每条线路最多尝试两次。重试可能额外计费。
+
+- 从收到请求到首次有效输出，连接失败、超时和站点允许重试的 408、429、500、502、503、504 按线路等待 3、5、10、20、30 秒，此后每次等待 30 秒。`Retry-After` 指定更长时间时按该时间等待。并发或 RPM 暂满时重新检查，等待期间释放站点并发。401、403 仅按站点配置有限重试。
+- 每 15 秒发送一次心跳。流式请求使用 SSE 注释，发过心跳后若最终失败，会发送 SSE 错误事件。非流式请求使用 HTTP 102。客户端仍可能自行超时或断开，断开后取消等待和上游请求。已经向客户端提交正文或工具调用后绝不重发，站点自身的总超时仍有效。
 
 管理页可逐站设置 `firstOutputTimeoutMs`（首输出等待，缺省90秒）。对慢或不稳定站可设30～60秒，尚未提交响应时更早换备用。实际首输出等待不超过该站整次请求的 `timeoutMs`；两项设置分别限制首输出和总时长。输出提交后仍不重发。摘要失败记录包含上游HTTP状态以便排查。
 

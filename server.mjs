@@ -1,4 +1,5 @@
 import http from 'node:http';
+import {createRetry,retryAfterMs} from './retry.mjs';
 import {readFile, writeFile, mkdir, rename} from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
@@ -57,7 +58,7 @@ export function validateConfig(input) {
       if(protocol && protocol!==s.protocol) throw new HttpError(400,'一个分组内的线路必须使用相同协议'); protocol=s.protocol;
       if(!g.allowModelFallback && firstModel && firstModel!==c.model) throw new HttpError(400,'不同模型需要先开启跨模型备用'); firstModel ||= c.model;
     }
-    return {id,name:text(g.name)||alias,alias,enabled:g.enabled!==false,allowModelFallback:!!g.allowModelFallback,protocol:protocol || g.protocol || 'responses',candidates};
+    return {id,name:text(g.name)||alias,alias,retryMinutes:int(g.retryMinutes,10,0,60),enabled:g.enabled!==false,allowModelFallback:!!g.allowModelFallback,protocol:protocol || g.protocol || 'responses',candidates};
   });
   return {sites,groups};
 }
@@ -123,12 +124,13 @@ function observeSse(protocol) {
   };
 }
 
-export async function createApp({dataDir=defaultDataDir,authResolver=resolveSiteAuth,importer=importDshSites,config:initialConfig,adminToken=randomBytes(32).toString('hex'),adaptiveRandom=Math.random}={}) {
+export async function createApp({dataDir=defaultDataDir,authResolver=resolveSiteAuth,importer=importDshSites,config:initialConfig,retryTiming,adminToken=randomBytes(32).toString('hex'),adaptiveRandom=Math.random}={}) {
   let config; const configFile=path.join(dataDir,'config.json');
   if(initialConfig) config=validateConfig(initialConfig);
   else {
     try{config=validateConfig(JSON.parse(await readFile(configFile,'utf8')));}catch(e){if(e.code!=='ENOENT') throw new Error('配置无法读取，请检查本地 config.json；未覆盖原文件'); config={sites:[],groups:[]};}
   }
+  let activeRelays=0;
   const states=new Map(); const logs=[]; let saving=Promise.resolve();
   const continuation=createContinuation();
   const adaptive=createAdaptiveRouter({random:adaptiveRandom,windowSize:50,persistenceFile:path.join(dataDir,'adaptive.json')});
@@ -136,7 +138,7 @@ export async function createApp({dataDir=defaultDataDir,authResolver=resolveSite
   const metrics=await createMetrics({dataDir});
   const runtimeFor=id=>{if(!states.has(id)) states.set(id,{active:0,requests:[],lastTest:null,successes:0,failures:0}); return states.get(id);};
   const record=row=>{logs.unshift({time:new Date().toISOString(),...row}); if(logs.length>1000) logs.pop();};
-  const state=()=>({config,runtime:{sites:Object.fromEntries([...states].map(([id,s])=>[id,{active:s.active,lastTest:s.lastTest,successes:s.successes,failures:s.failures}])),logs},routing:{turnAffinity:{enabled:true,version:1},retry:{attemptsPerRoute:2},adaptive:adaptive.snapshot(config.groups.flatMap(g=>g.candidates)),persistenceError:adaptive.persistenceError},connection:{baseURL:`http://127.0.0.1:${server.address()?.port || 43127}/v1`,credentialConfigured:false}});
+  const state=()=>({config,runtime:{activeRelays,sites:Object.fromEntries([...states].map(([id,s])=>[id,{active:s.active,lastTest:s.lastTest,successes:s.successes,failures:s.failures}])),logs},routing:{turnAffinity:{enabled:true,version:1},retry:{attemptsPerRoute:2,defaultMinutes:10,heartbeatMs:15000},adaptive:adaptive.snapshot(config.groups.flatMap(g=>g.candidates)),persistenceError:adaptive.persistenceError},connection:{baseURL:`http://127.0.0.1:${server.address()?.port || 43127}/v1`,credentialConfigured:false}});
   async function save(next) {
     const checked=validateConfig(next);
     const task=saving.catch(()=>{}).then(async()=>{await mkdir(dataDir,{recursive:true}); const tmp=configFile+'.tmp'; await writeFile(tmp,JSON.stringify(checked,null,2),'utf8'); await rename(tmp,configFile); config=checked;}); saving=task; await task;
@@ -207,27 +209,37 @@ export async function createApp({dataDir=defaultDataDir,authResolver=resolveSite
     const weighted=opaque?[]:adaptive.order(group.candidates);
     const turnCandidate=turnPin?weighted.find(c=>c.siteId===turnPin.siteId&&c.model===turnPin.model):null;
     const routeCandidates=opaque?(pinnedCandidate?[pinnedCandidate]:pinned?[]:group.candidates.slice(0,1)):turnCandidate?[turnCandidate,...weighted.filter(c=>c!==turnCandidate)]:weighted;
-    routes: for(const candidate of routeCandidates) {
-      for(let routeAttempt=0;routeAttempt<2;routeAttempt++) {
-        if(clientController.signal.aborted)return;
+    const retry=createRetry({minutes:group.retryMinutes,client:clientController.signal,res,stream:body.stream,protocol,requestId,started},retryTiming);
+    activeRelays++;
+    try {
+      routes: for(const {candidate,wait} of retry.routes(routeCandidates)) {
+        if(wait)await wait;
+        if(retry.signal.aborted || retry.expired || !config.groups.includes(group))break;
         const site=config.sites.find(s=>s.id===candidate.siteId); if(!site) continue;
         const deadline=Date.now()+site.timeoutMs;
         let waiting;
-        while((waiting=continuation.waitIfBusy(site,body,req.headers,clientController.signal,deadline))) {
+        while((waiting=continuation.waitIfBusy(site,body,req.headers,retry.signal,deadline))) {
           const ready=await waiting;
           if(clientController.signal.aborted)return;
+          if(retry.signal.aborted || retry.expired)break routes;
           if(!ready || !config.sites.includes(site)) {
+            if(!ready)retry.failed({busy:true});
             attempts.push({siteId:site.id,model:candidate.model,status:0,skipped:true,reason:'会话等待已满、超时或站点配置变更'});
             continue routes;
           }
         }
-        const slot=acquire(site); if(slot.error) {attempts.push({siteId:site.id,model:candidate.model,status:0,reason:slot.error,skipped:true}); break;}
+        const slot=acquire(site);
+        if(slot.error) {
+          attempts.push({siteId:site.id,model:candidate.model,status:0,reason:slot.error,skipped:true});
+          if(site.enabled)retry.failed({busy:true});
+          continue;
+        }
         // Reserve before the first await so concurrent calls in this turn see the same route.
         adaptive.pin(turnKey,site.id,candidate.model);
         const stepStart=Date.now(); let upstreamStatus=0; let committed=false; let upstreamStreamError=false; let firstOutputTimedOut=false;let siteTimedOut=false;
         const controller=new AbortController(); const timer=setTimeout(()=>{siteTimedOut=true;controller.abort();},site.timeoutMs);
         const firstOutputLimit=Math.min(site.firstOutputTimeoutMs,site.timeoutMs);
-        const signal=AbortSignal.any([controller.signal,clientController.signal]);
+        const signal=AbortSignal.any([controller.signal,retry.signal]);
         let firstOutputTimer=null;
         const startFirstOutput=()=>{
           signal.throwIfAborted();
@@ -252,7 +264,7 @@ export async function createApp({dataDir=defaultDataDir,authResolver=resolveSite
               extraRequest();
               const summaryHeaders=Object.fromEntries(['session_id','x-session-id','x-session-affinity','x-client-request-id'].map(name=>[name,summaryBody.prompt_cache_key]));
               const response=await upstream({...site,bodyOverrides:{}},candidate.model,summaryBody,summarySignal,summaryHeaders,{kind:'summary',clientSignal:clientController.signal});
-              if(!response.ok) {const status=response.status;await response.body?.cancel();throw Object.assign(new HttpError(502,`自动接续的摘要请求失败（HTTP ${status}）`),{upstreamFailure:penalizedStatus(status),upstreamHttpStatus:status});}
+              if(!response.ok) {const status=response.status;await response.body?.cancel();throw Object.assign(new HttpError(502,`自动接续的摘要请求失败（HTTP ${status}）`),{upstreamFailure:penalizedStatus(status),upstreamHttpStatus:status,retryAfterMs:retryAfterMs(response.headers.get('retry-after'))});}
               return boundedJson(response);
             };
             try {
@@ -296,6 +308,7 @@ export async function createApp({dataDir=defaultDataDir,authResolver=resolveSite
             attempts.push({siteId:site.id,model:candidate.model,status:response.status,latencyMs:Date.now()-stepStart,reason:`HTTP ${response.status}`});
             // Retry rules belong to each site. A non-retryable request failure ends the attempt chain.
             if(!site.retryStatuses.includes(response.status)){terminalStatus=response.status;break routes;}
+            retry.failed({status:response.status,after:retryAfterMs(response.headers.get('retry-after'))});
             continue;
           }
           if(body.stream) {
@@ -310,16 +323,19 @@ export async function createApp({dataDir=defaultDataDir,authResolver=resolveSite
                 if(prefix.length>1024*1024) throw new HttpError(502,'上游准备事件过多');
                 observer.push(item.value);
               }
+              signal.throwIfAborted();
               clearTimeout(firstOutputTimer);firstOutputTimer=null;
               firstOutputMs=observer.firstOutputAt===null?null:Math.max(0,observer.firstOutputAt-stepStart);
             } catch(e) {await reader.cancel().catch(()=>{});reader.releaseLock();throw e;}
-            res.writeHead(200,{'Content-Type':'text/event-stream','Cache-Control':'no-cache','X-Accel-Buffering':'no','X-Route-Pool-Request':requestId});
+            retry.stop();
+            retry.headers();
             committed=true;
             const stream=Readable.from((async function*(){try{yield prefix; while(true){const item=await reader.read();if(item.done){observer.finish();break;} observer.push(item.value);firstOutputMs=observer.firstOutputAt===null?null:Math.max(0,observer.firstOutputAt-stepStart);yield item.value;}}catch(e){if(!clientController.signal.aborted)upstreamStreamError=true;throw e;}finally{await reader.cancel().catch(()=>{});reader.releaseLock();}})());
             await pipeline(stream,res,{signal});
           } else {
             const result=await boundedJson(response);
             if(result.error || result.status==='failed' || (protocol==='chat'?!Array.isArray(result.choices):!Array.isArray(result.output))) throw new HttpError(502,'上游返回失败或非预期数据');
+            signal.throwIfAborted();
             committed=true; send(res,200,result);
           }
           runtimeFor(site.id).successes++; runtimeFor(site.id).coolUntil=0;
@@ -330,20 +346,31 @@ export async function createApp({dataDir=defaultDataDir,authResolver=resolveSite
           if(firstOutputTimedOut) e=new HttpError(504,`首输出等待超过 ${Math.round(firstOutputLimit/1000)} 秒`);
           metrics.error(response);
           if(clientController.signal.aborted && !upstreamStreamError)return;
-          lastStatus=e.status || 502;
+          if(retry.signal.aborted && !committed) {
+            attempts.push({siteId:site.id,model:candidate.model,status:504,latencyMs:Date.now()-stepStart,reason:'自动重试时间已用完'});
+            lastStatus=504;break routes;
+          }
+          lastStatus=e.upstreamHttpStatus ?? (e.status || 502);
           const penalize=siteTimedOut || firstOutputTimedOut || (e.upstreamHttpStatus!==undefined?penalizedStatus(e.upstreamHttpStatus):!!e.upstreamFailure || receivedUpstream && upstreamStatus<400 && !e.continuation);if(penalize)failed(site);adaptive.record(site.id,candidate.model,{success:false,latencyMs:Date.now()-stepStart,penalize});if(penalize)adaptive.forget(sessionKey,site.id,candidate.model);
           adaptive.forget(turnKey,site.id,candidate.model);
           attempts.push({siteId:site.id,model:candidate.model,status:e.status || 0,latencyMs:Date.now()-stepStart,reason:committed?(e instanceof HttpError?`${e.message}，未重发`:'输出中断，未重发'):(e instanceof HttpError || e.continuation?e.message:'连接失败或请求超时')});
-          if(committed || res.headersSent) {record({id:requestId,alias:group.alias,ok:false,latencyMs:Date.now()-started,attempts}); if(!res.destroyed)res.destroy(); return;}
-          // Local credential/configuration failures are not made healthier by retrying.
-          if(!penalize)break;
+          if(committed) {record({id:requestId,alias:group.alias,ok:false,latencyMs:Date.now()-started,attempts}); if(!res.destroyed)res.destroy(); return;}
+          if(e.upstreamHttpStatus && !site.retryStatuses.includes(e.upstreamHttpStatus)) {
+            terminalStatus=e.upstreamHttpStatus;break routes;
+          }
+          if(penalize) {
+            // Malformed responses get the bounded second attempt, never a prolonged loop.
+            const transient=firstOutputTimedOut || siteTimedOut || e.upstreamFailure || (receivedUpstream && !(e instanceof HttpError));
+            retry.failed({status:e.upstreamHttpStatus ?? (transient?502:0),after:e.retryAfterMs});
+          }
         } finally {clearTimeout(firstOutputTimer);continuationRequest?.close();clearTimeout(timer);slot.release();}
       }
-    }
-    record({id:requestId,alias:group.alias,ok:false,latencyMs:Date.now()-started,attempts});
-    if(terminalStatus!==null)send(res,terminalStatus,{error:{message:`上游线路拒绝请求（HTTP ${terminalStatus}），已按本站策略停止重试`,type:'upstream_rejected',request_id:requestId}});
-    else if(opaque && routeCandidates.length===1 && attempts.some(a=>a.siteId===routeCandidates[0].siteId && a.status>=400 && a.status<=599))send(res,lastStatus,{error:{message:`固定会话线路拒绝请求（HTTP ${lastStatus}），未跨站重试`,type:'pinned_upstream_rejected',request_id:requestId}});
-    else send(res,503,{error:{message:'当前分组没有可用线路；请稍后重试并查看管理页尝试记录',type:'route_pool_unavailable',request_id:requestId,last_upstream_status:lastStatus>=400&&lastStatus<=599?lastStatus:null}});
+      if(clientController.signal.aborted)return;
+      record({id:requestId,alias:group.alias,ok:false,latencyMs:Date.now()-started,attempts});
+      if(terminalStatus!==null)retry.finish(terminalStatus,{message:`上游线路拒绝请求（HTTP ${terminalStatus}），已按本站策略停止重试`,type:'upstream_rejected',request_id:requestId});
+      else if(opaque && routeCandidates.length===1 && attempts.some(a=>a.siteId===routeCandidates[0].siteId && a.status>=400 && a.status<=599))retry.finish(lastStatus,{message:`固定会话线路拒绝请求（HTTP ${lastStatus}），未跨站重试`,type:'pinned_upstream_rejected',request_id:requestId});
+      else retry.finish(503,{message:retry.expired?'自动重试时间已用完':'当前分组没有可用线路，请查看管理页尝试记录',type:'route_pool_unavailable',request_id:requestId,last_upstream_status:lastStatus>=400&&lastStatus<=599?lastStatus:null});
+    } finally {retry.stop();activeRelays--;}
   }
   const server=http.createServer(async(req,res)=>{
     try {

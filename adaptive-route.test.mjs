@@ -70,7 +70,8 @@ test('不透明响应句柄只尝试绑定站点，未知会话只尝试配置�
  let aCalls=0,bCalls=0;
  const a=await mock(async(req,res)=>{aCalls++;let body='';for await(const c of req)body+=c;const parsed=JSON.parse(body);reply(res,parsed.previous_response_id?502:200,parsed.previous_response_id?{error:{message:'handle belongs elsewhere'}}:{output:[],id:'resp_a'});});
  const b=await mock(async(req,res)=>{bCalls++;reply(res,200,{output:[],id:'resp_b'});});
- const app=await make(makeConfig(a,b),()=>0);
+ const config=makeConfig(a,b);config.groups[0].retryMinutes=0;
+ const app=await make(config,()=>0);
  const normal=await call(app,{input:[{role:'user',content:'hello'}],prompt_cache_key:'session-a'});assert.equal(normal.status,200);await normal.json();assert.equal(aCalls,1);
  const pinned=await call(app,{input:[{type:'item_reference',id:'item_1'}],previous_response_id:'resp_a',prompt_cache_key:'session-a'});assert.equal(pinned.status,502);await pinned.json();assert.equal(aCalls,3);assert.equal(bCalls,0);
  const unknown=await call(app,{input:[{type:'item_reference',id:'item_2'}],previous_response_id:'resp_unknown'});assert.equal(unknown.status,502);await unknown.json();assert.equal(aCalls,5);assert.equal(bCalls,0);
