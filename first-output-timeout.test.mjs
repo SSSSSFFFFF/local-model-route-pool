@@ -18,6 +18,88 @@ async function withApp(run){
 }
 const request=(app,model='pool')=>fetch(`http://127.0.0.1:${app.server.address().port}/v1/responses`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({model,input:'hello',stream:true})});
 
+test('接续: 取消等待释放队列位置，其他会话不受阻塞',async()=>{
+  const {createContinuation}=await import('./continuation.mjs');
+  const manager=createContinuation();
+  const site={id:'one',autoContinue:true,protocol:'responses'};
+  const body={prompt_cache_key:'same',input:[]};
+  const owner=manager.open(site,body,{});
+  const controller=new AbortController();
+  const wait=()=>manager.waitIfBusy(site,body,{},controller.signal,Date.now()+1000);
+  const waiting=Array.from({length:8},wait);
+  assert.equal(await wait(),false);
+  assert.equal(manager.waitIfBusy(site,{prompt_cache_key:'other'},{},controller.signal,Date.now()+1000),null);
+  controller.abort();
+  assert.deepEqual(await Promise.all(waiting),Array(8).fill(false));
+  const last=manager.waitIfBusy(site,body,{},new AbortController().signal,Date.now()+1000);
+  owner.close();
+  assert.equal(await last,true);
+});
+
+for(const scenario of ['slow','timeout','unavailable','forbidden']) {
+ test(`接续: ${scenario} 时的首输出计时、历史与同会话等待`,async()=>withApp(async({mock,make})=>{
+  const seen=[];
+  const started=Promise.withResolvers();
+  let summaries=0;
+  const summarize=async signal=>{
+    summaries++;
+    started.resolve();
+    if(scenario==='timeout') await new Promise(resolve=>signal.addEventListener('abort',resolve,{once:true}));
+    if(scenario==='slow') await new Promise(resolve=>setTimeout(resolve,1150));
+    if(scenario==='forbidden') return {error:'response',status:403};
+    if(scenario==='unavailable') return {error:'response',status:503};
+    signal.throwIfAborted();
+    return {text:'saved details'};
+  };
+  const baseURL=await mock(async(req,res)=>{
+    let json=''; for await(const chunk of req)json+=chunk;
+    const body=JSON.parse(json);
+    if(!body.stream){
+      // The standalone distribution uses a JSON upstream for summaries.
+      const result=await summarize(AbortSignal.timeout(1500)).catch(()=>null);
+      if(!result || res.destroyed)return;
+      res.writeHead(result.status??200,{'content-type':'application/json'});
+      return res.end(JSON.stringify({status:'completed',output:[{type:'message',content:[{type:'output_text',text:result.text}]}]}));
+    }
+    seen.push(body);
+    if(body.prompt_cache_key==='same') {
+      res.writeHead(400,{'content-type':'application/json'});
+      return res.end(JSON.stringify({error:{code:'session_turn_limit_exceeded'}}));
+    }
+    res.writeHead(200,{'content-type':'text/event-stream'});res.end(sse('continued'));
+  });
+  const site={id:'one',name:'one',baseURL,protocol:'responses',models:['m'],timeoutMs:3000,firstOutputTimeoutMs:1000,maxConcurrency:1,autoContinue:true};
+  const app=await make({sites:[site],groups:[{id:'g',name:'g',alias:'pool',candidates:[{siteId:'one',model:'m'}]}]},
+    {dshRequest:(_,ctx)=>summarize(ctx.signal)});
+  const input=Array.from({length:scenario==='unavailable'?80:12},(_,i)=>({role:'user',content:'history '+i}));
+  input.push({type:'function_call',call_id:'c',name:'read',arguments:'{}'},{type:'function_call_output',call_id:'c',output:'result'});
+  const send=history=>fetch(endpoint(app.server)+'/responses',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({input:history,model:'pool',stream:true,prompt_cache_key:'same'})});
+  const first=send(input);
+  await started.promise;
+  const next=scenario==='slow'?send([...input,{role:'user',content:'next'}]):null;
+  const response=await first;
+  if(scenario==='forbidden') {
+    assert.equal(response.status,503);await response.text();
+    assert.ok(seen.every(item=>item.prompt_cache_key==='same'));return;
+  }
+  assert.equal(response.status,200);assert.match(await response.text(),/continued/);
+  const follow=await (next??send([...input,{role:'user',content:'next'}]));
+  assert.equal(follow.status,200);assert.match(await follow.text(),/continued/);
+  assert.equal(summaries,1);
+  assert.equal(seen.length,scenario==='unavailable'?2:3);
+  const resumed=seen.at(-2);
+  assert.notEqual(resumed.prompt_cache_key,'same');
+  assert.equal(seen.at(-1).prompt_cache_key,resumed.prompt_cache_key);
+  assert.equal(seen.at(-1).input.at(-1).content,'next');
+  assert.equal(resumed.input.at(-1).call_id,resumed.input.at(-2).call_id);
+  if(scenario==='slow') assert.match(resumed.input[0].content[0].text,/saved details/);
+  else {
+    assert.deepEqual(resumed.input.slice(0,-2),input.slice(0,-2));
+    assert.ok(app.state().runtime.logs.some(row=>row.attempts.some(a=>a.status===(scenario==='timeout'?504:503)&&a.reason.includes('保留历史'))));
+  }
+ }));
+}
+
 test('流式首输出超时在未向客户端提交前切换备用线路',async()=>withApp(async({mock,make})=>{
  let backupCalls=0;
  const slow=await mock((req,res)=>{req.resume();setTimeout(()=>{if(!res.destroyed){res.writeHead(200,{'content-type':'text/event-stream'});res.end(sse('late'));}},1500);});

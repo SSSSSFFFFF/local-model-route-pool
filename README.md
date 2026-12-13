@@ -102,7 +102,11 @@ Set `firstOutputTimeoutMs` per site in the dashboard (default: 90 seconds). A sh
 
 Automatic continuation is optional, Responses-only, and enabled per site. It requires complete history to summarize. Opaque handles such as `previous_response_id`, conversation handles, or item references are not randomly routed across providers: a known session is sent only to its bound site; an unknown session is limited to the configured first candidate. Provider-specific handles cannot generally be migrated between vendors.
 
-Summaries are lossy and kept only in memory (up to about 64 sessions / 16 MiB, with four-hour idle expiry); they are cleared when the service restarts. This is not a general-purpose migration layer for private Cursor, Cline, Claude Code, or other agent session state.
+Summary generation has a separate deadline of 90 seconds or half the remaining attempt budget, whichever is shorter. The first-output timer restarts when forwarding resumes. Up to eight requests can wait for the same session for at most one site timeout without using site slots or RPM.
+
+On a single route with full history, a summary timeout, transport error, HTTP 408 or 5xx can resume on that site using the previous checkpoint and all later messages, or the entire history if there is no checkpoint. This can increase input costs or exceed the context window. Authentication errors, rate limits, invalid summaries and opaque handles do not trigger this fallback.
+
+Summaries are lossy and kept only in memory (up to about 64 sessions / 16 MiB, with four-hour idle expiry). They are cleared when the service restarts.
 
 ## Security and scope
 
@@ -225,7 +229,11 @@ TTFT 因子 = clamp(sqrt(30 秒 / TTFT), 0.4, 2)
 
 自动接续仅支持 Responses 协议，并须在站点设置中启用。它需要完整历史才能安全摘要；不透明的 `previous_response_id`、conversation 或 item reference 不会随机切换供应商。已知会话绑定只发回原站，未知绑定只尝试配置中的首候选，以免把供应商私有句柄发给错误站点。
 
-摘要会临时保存在内存，最多约 64 个会话、16 MiB 摘要预算、空闲 4 小时清理；服务重启后会丢失。摘要是有损的，不能保证恢复所有隐含信息；不支持的历史结构或摘要失败时会保留原请求并按备用策略处理。该功能不是 Claude/Cline/Cursor 等 Agent 私有会话状态的通用迁移机制。
+自动摘要不占用流式首输出时限。摘要最多用 90 秒，且不超过本次尝试剩余总时长的一半。恢复转发时重新计算首输出时限，整次尝试仍受 `timeoutMs` 限制。同站同会话最多等候 8 个请求，等候上限为该站 `timeoutMs`，期间不占站点并发或 RPM，客户端断开即取消等待。
+
+只有一个候选且请求提供完整历史时，摘要遇到超时、网络错误、HTTP 408 或 5xx 可在原站继续，保留已有摘要和之后的全部消息，没有已有摘要时使用全部历史。保留历史可能增加输入费用或超出上下文窗口。鉴权拒绝、限流、无效摘要和不透明句柄不会触发这条恢复路径。多候选组沿用备用策略，输出提交后不重发。
+
+摘要会临时保存在内存，最多约 64 个会话、16 MiB 摘要预算、空闲 4 小时清理，服务重启后会丢失。摘要是有损的，不能保证恢复所有隐含信息。该功能不是 Claude/Cline/Cursor 等 Agent 私有会话状态的通用迁移机制。
 
 ## 配置与凭据
 

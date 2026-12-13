@@ -211,6 +211,16 @@ export async function createApp({dataDir=defaultDataDir,authResolver=resolveSite
       for(let routeAttempt=0;routeAttempt<2;routeAttempt++) {
         if(clientController.signal.aborted)return;
         const site=config.sites.find(s=>s.id===candidate.siteId); if(!site) continue;
+        const deadline=Date.now()+site.timeoutMs;
+        let waiting;
+        while((waiting=continuation.waitIfBusy(site,body,req.headers,clientController.signal,deadline))) {
+          const ready=await waiting;
+          if(clientController.signal.aborted)return;
+          if(!ready || !config.sites.includes(site)) {
+            attempts.push({siteId:site.id,model:candidate.model,status:0,skipped:true,reason:'会话等待已满、超时或站点配置变更'});
+            continue routes;
+          }
+        }
         const slot=acquire(site); if(slot.error) {attempts.push({siteId:site.id,model:candidate.model,status:0,reason:slot.error,skipped:true}); break;}
         // Reserve before the first await so concurrent calls in this turn see the same route.
         adaptive.pin(turnKey,site.id,candidate.model);
@@ -218,7 +228,11 @@ export async function createApp({dataDir=defaultDataDir,authResolver=resolveSite
         const controller=new AbortController(); const timer=setTimeout(()=>{siteTimedOut=true;controller.abort();},site.timeoutMs);
         const firstOutputLimit=Math.min(site.firstOutputTimeoutMs,site.timeoutMs);
         const signal=AbortSignal.any([controller.signal,clientController.signal]);
-        let firstOutputTimer=body.stream?setTimeout(()=>{firstOutputTimedOut=true;controller.abort();},firstOutputLimit):null;
+        let firstOutputTimer=null;
+        const startFirstOutput=()=>{
+          signal.throwIfAborted();
+          if(body.stream) firstOutputTimer=setTimeout(()=>{firstOutputTimedOut=true;controller.abort();},firstOutputLimit);
+        };
         let continuationRequest; let response; let firstOutputMs=null;let receivedUpstream=false;
         try {
           continuationRequest=continuation.open(site,body,req.headers);
@@ -228,17 +242,40 @@ export async function createApp({dataDir=defaultDataDir,authResolver=resolveSite
             state.requests.push(now);
           };
           const compact=async reason=>{
-            const prepared=await continuationRequest.compact(async summaryBody=>{
+            clearTimeout(firstOutputTimer);
+            signal.throwIfAborted();
+            const summaryStart=Date.now();
+            const budget=Math.min(90000,Math.max(1,Math.floor((site.timeoutMs-(summaryStart-stepStart))/2)));
+            const timeout=AbortSignal.timeout(budget);
+            const summarySignal=AbortSignal.any([signal,timeout]);
+            const summarize=async summaryBody=>{
               extraRequest();
               const summaryHeaders=Object.fromEntries(['session_id','x-session-id','x-session-affinity','x-client-request-id'].map(name=>[name,summaryBody.prompt_cache_key]));
-              const response=await upstream({...site,bodyOverrides:{}},candidate.model,summaryBody,signal,summaryHeaders,{kind:'summary',clientSignal:clientController.signal});
+              const response=await upstream({...site,bodyOverrides:{}},candidate.model,summaryBody,summarySignal,summaryHeaders,{kind:'summary',clientSignal:clientController.signal});
               if(!response.ok) {const status=response.status;await response.body?.cancel();throw Object.assign(new HttpError(502,`自动接续的摘要请求失败（HTTP ${status}）`),{upstreamFailure:penalizedStatus(status),upstreamHttpStatus:status});}
               return boundedJson(response);
-            });
-            attempts.push({siteId:site.id,model:candidate.model,status:200,reason:`自动摘要接续：${reason}`});
-            return prepared;
+            };
+            try {
+              const prepared=await continuationRequest.compact(summarize);
+              attempts.push({siteId:site.id,model:candidate.model,status:200,latencyMs:Date.now()-summaryStart,reason:`自动摘要接续：${reason}`});
+              return prepared;
+            } catch(error) {
+              signal.throwIfAborted();
+              const status=timeout.aborted?504:error.upstreamHttpStatus??error.status;
+              const transient=error.upstreamHttpStatus!==undefined
+                ? error.upstreamHttpStatus===408 || error.upstreamHttpStatus>=500
+                : timeout.aborted || error.upstreamFailure;
+              if(!transient || opaque || routeCandidates.length!==1) {
+                if(timeout.aborted) throw Object.assign(new HttpError(504,'自动摘要超时'),{upstreamFailure:true});
+                throw error;
+              }
+              const prepared=continuationRequest.resumeUncompressed();
+              attempts.push({siteId:site.id,model:candidate.model,status,latencyMs:Date.now()-summaryStart,reason:timeout.aborted?'自动摘要超时，保留历史接续':'自动摘要失败，保留历史接续'});
+              return prepared;
+            }
           };
           let prepared=continuationRequest?.due?await compact('接近100次请求上限'):(continuationRequest?.apply() || {body,headers:{}});
+          startFirstOutput();
           continuationRequest?.attempted();
           response=await upstream(site,candidate.model,prepared.body,signal,prepared.headers,{kind:'relay',clientSignal:clientController.signal}); upstreamStatus=response.status;receivedUpstream=true;
           if(response.status===400 && continuationRequest && !continuationRequest.recovered) {
@@ -246,6 +283,7 @@ export async function createApp({dataDir=defaultDataDir,authResolver=resolveSite
             if(isTurnLimit(errorBody)) {
               attempts.push({siteId:site.id,model:candidate.model,status:400,reason:'会话达到100次上限，尝试摘要接续'});
               prepared=await compact('上游会话已触顶');
+              startFirstOutput();
               extraRequest();continuationRequest.attempted();
               response=await upstream(site,candidate.model,prepared.body,signal,prepared.headers,{kind:'relay',clientSignal:clientController.signal});upstreamStatus=response.status;receivedUpstream=true;
             }

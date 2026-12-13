@@ -64,12 +64,35 @@ export function createContinuation() {
       bytes-=Buffer.byteLength(value.summary||'');sessions.delete(key);
     }
   }
+  function sessionKey(site,body,headers) {
+    if(!site.autoContinue || site.protocol!=='responses') return null;
+    const incoming=body.prompt_cache_key || headers['session_id'] || headers['x-session-id'] || headers['x-session-affinity'];
+    return incoming?digest(site.id+'\0'+String(incoming)):null;
+  }
   return {
+    // Wait before taking a site slot. Recheck after waking: a retry may already own it.
+    waitIfBusy(site,body,headers,signal,deadline) {
+      const state=sessions.get(sessionKey(site,body,headers));
+      if(!state?.busy) return null;
+      const waiters=state.waiters??=new Set();
+      const remaining=deadline-Date.now();
+      if(remaining<=0 || waiters.size>=8 || signal.aborted) return Promise.resolve(false);
+      return new Promise(resolve=>{
+        const finish=ready=>{
+          clearTimeout(timer);
+          signal.removeEventListener('abort',stop);
+          waiters.delete(finish);
+          resolve(ready);
+        };
+        const stop=()=>finish(false);
+        const timer=setTimeout(stop,remaining);
+        signal.addEventListener('abort',stop,{once:true});
+        waiters.add(finish);
+      });
+    },
     open(site,body,headers) {
       if(!site.autoContinue || site.protocol!=='responses') return null;
-      // Identity is used only as a hash; never forward arbitrary client headers.
-      const incoming=body.prompt_cache_key || headers['session_id'] || headers['x-session-id'] || headers['x-session-affinity'];
-      const key=incoming?digest(site.id+'\0'+String(incoming)):null;
+      const key=sessionKey(site,body,headers);
       const fullHistory=Array.isArray(body.input) && !body.previous_response_id && !body.conversation && !body.input.some(item=>item.type==='item_reference');
       const historyTurns=fullHistory?body.input.filter(item=>item?.role==='user').length:0;
       prune();
@@ -77,7 +100,7 @@ export function createContinuation() {
       if(state?.busy) throw recoveryError('同一会话正在接续或请求中，请稍后重试');
       if(key && !state && sessions.size>=maxSessions) throw recoveryError('接续会话缓存已满，请稍后重试');
       if(!state) state={count:0,identity:null,summary:null,cut:0,prefix:null,used:Date.now(),busy:false};
-      if(state.summary && (!Array.isArray(body.input) || digest(body.input.slice(0,state.cut))!==state.prefix)) {
+      if(state.identity && (!fullHistory || digest(body.input.slice(0,state.prefixLength??state.cut))!==state.prefix)) {
         state={count:0,identity:null,summary:null,cut:0,prefix:null,used:Date.now(),busy:false};
       }
       state.used=Date.now();state.busy=true;
@@ -85,15 +108,36 @@ export function createContinuation() {
       let recovered=false;
       const apply=()=>{
         if(!state.identity)return {body,headers:{}};
-        const input=state.summary?[{role:'user',content:[{type:'input_text',text:'Conversation checkpoint (reference summary of earlier history):\n'+state.summary}]},...freshInput(body.input.slice(state.cut),state.identity)]:body.input;
+        const tail=freshInput(body.input.slice(state.cut),state.identity);
+        const input=state.summary?[{role:'user',content:[{type:'input_text',text:'Conversation checkpoint (reference summary of earlier history):\n'+state.summary}]},...tail]:tail;
         return {body:{...body,input,prompt_cache_key:state.identity,store:false},headers:Object.fromEntries(affinityHeaders.map(name=>[name,state.identity]))};
       };
       return {
-        get due(){const turns=state.summary?body.input.slice(state.cut).filter(item=>item?.role==='user').length:historyTurns;return (!!key && state.count>=limit) || turns>=historyLimit;},
+        get due(){
+          const turns=state.summary?body.input.slice(state.cut).filter(item=>item?.role==='user').length:historyTurns;
+          return (!!key && state.count>=limit) || turns>=(state.nextSummaryAt??historyLimit);
+        },
         get recovered(){return recovered;},
         apply,
         attempted(){state.count++;},
-        close(){state.busy=false;state.used=Date.now();},
+        close(){
+          state.busy=false;state.used=Date.now();
+          state.waiters?.forEach(wake=>wake(true));
+        },
+        resumeUncompressed(){
+          if(!fullHistory || !recovered) throw recoveryError('接续需要完整历史');
+          // Keep any existing checkpoint plus every subsequent item. Validate before publishing.
+          const identity=randomUUID();
+          const tail=body.input.slice(state.cut);
+          freshInput(tail,identity);
+          state.identity=identity;state.count=0;
+          if(!state.summary){
+            state.prefixLength=Math.max(1,body.input.length-8);
+            state.prefix=digest(body.input.slice(0,state.prefixLength));
+          }
+          state.nextSummaryAt=tail.filter(item=>item?.role==='user').length+historyLimit;
+          return apply();
+        },
         async compact(requestSummary) {
           if(recovered) throw recoveryError('本次请求已接续一次，停止重复摘要');
           recovered=true;
@@ -115,6 +159,8 @@ export function createContinuation() {
           // Prepare the complete transformed tail before publishing a new checkpoint.
           freshInput(body.input.slice(cut),identity);
           state.summary=summary;state.cut=cut;state.prefix=digest(prefix);state.identity=identity;state.count=0;
+          delete state.prefixLength;
+          delete state.nextSummaryAt;
           return apply();
         },
       };
