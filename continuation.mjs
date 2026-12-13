@@ -1,7 +1,7 @@
 import {createHash, randomUUID} from 'node:crypto';
 
 const digest=value=>createHash('sha256').update(typeof value==='string'?value:JSON.stringify(value)).digest('hex');
-const affinityHeaders=['session_id','x-session-id','x-session-affinity','x-client-request-id'];
+const affinityHeaders=['session-id','session_id','x-session-id','x-session-affinity','x-client-request-id'];
 const limit=90;
 const historyLimit=80;
 const maxSessions=64;
@@ -66,7 +66,7 @@ export function createContinuation() {
   }
   function sessionKey(site,body,headers) {
     if(!site.autoContinue || site.protocol!=='responses') return null;
-    const incoming=body.prompt_cache_key || headers['session_id'] || headers['x-session-id'] || headers['x-session-affinity'];
+    const incoming=body.prompt_cache_key || headers['session-id'] || headers['session_id'] || headers['x-session-id'] || headers['x-session-affinity'];
     return incoming?digest(site.id+'\0'+String(incoming)):null;
   }
   return {

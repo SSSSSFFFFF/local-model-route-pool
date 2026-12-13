@@ -34,6 +34,20 @@ async function fixture(t,handler,{timing={},group={},site={},count=1,protocol='r
   return {app,calls,config,send,dataDir,base};
 }
 
+test('retry: preserve matching Responses session headers only',async t=>{
+  const headers=[];
+  const {base}=await fixture(t,(res,n,req)=>{headers.push(req.headers);ok(res);});
+  for(const key of ['session-test','other']){
+    const result=await fetch(base+'/v1/responses',{method:'POST',
+      headers:{'content-type':'application/json','session-id':key,'x-client-request-id':key},
+      body:JSON.stringify({model:'pool',input:'test',prompt_cache_key:'session-test'})});
+    assert.equal(result.status,200);await result.json();
+  }
+  for(const name of ['session-id','x-client-request-id']){
+    assert.equal(headers[0][name],'session-test');assert.equal(headers[1][name],undefined);
+  }
+});
+
 test('retry: default policy, per-group limits and persistence',async t=>{
   const {app,config,base,dataDir}=await fixture(t,ok);
   assert.deepEqual(backoffMs,[3000,5000,10000,20000,30000]);
@@ -134,10 +148,23 @@ for(const waiting of [true,false])test(`retry: client abort during ${waiting?'ba
   },{timing:{steps:[200],heartbeatMs:15}});
   const controller=new AbortController();const request=send(true,controller.signal);await started.promise;
   const response=await request;assert.equal(app.state().runtime.activeRelays,1);
-  if(waiting)assert.equal(app.state().runtime.sites.s0.active,0);
+  const [pending]=app.state().runtime.pending;
+  assert.equal(pending.pending,true);
+  if(waiting){
+    assert.equal(app.state().runtime.sites.s0.active,0);
+    assert.equal(pending.attempts[0].status,503);
+  }
   controller.abort();await response.text().catch(()=>{});await closed.promise;await delay(230);
   assert.equal(calls.length,1);assert.equal(app.state().runtime.activeRelays,0);assert.equal(app.state().runtime.sites.s0.active,0);
-  if(!waiting)assert.equal(app.state().runtime.sites.s0.failures,0);
+  const {logs,pending:remaining}=app.state().runtime;
+  assert.equal(remaining.length,0);assert.equal(logs.length,1);
+  assert.equal(logs[0].id,pending.id);assert.equal(logs[0].cancelled,true);
+  assert.equal(logs[0].attempts.length,1);
+  if(waiting)assert.equal(logs[0].attempts[0].status,503);
+  else {
+    assert.equal(logs[0].attempts[0].cancelled,true);
+    assert.equal(app.state().runtime.sites.s0.failures,0);
+  }
 });
 
 test('retry: live stream outlasts retry deadline, with no heartbeats after output',async t=>{

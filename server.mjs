@@ -131,14 +131,14 @@ export async function createApp({dataDir=defaultDataDir,authResolver=resolveSite
     try{config=validateConfig(JSON.parse(await readFile(configFile,'utf8')));}catch(e){if(e.code!=='ENOENT') throw new Error('配置无法读取，请检查本地 config.json；未覆盖原文件'); config={sites:[],groups:[]};}
   }
   let activeRelays=0;
-  const states=new Map(); const logs=[]; let saving=Promise.resolve();
+  const states=new Map(); const pendingRelays=new Map(); const logs=[]; let saving=Promise.resolve();
   const continuation=createContinuation();
   const adaptive=createAdaptiveRouter({random:adaptiveRandom,windowSize:50,persistenceFile:path.join(dataDir,'adaptive.json')});
   await adaptive.ready();
   const metrics=await createMetrics({dataDir});
   const runtimeFor=id=>{if(!states.has(id)) states.set(id,{active:0,requests:[],lastTest:null,successes:0,failures:0}); return states.get(id);};
   const record=row=>{logs.unshift({time:new Date().toISOString(),...row}); if(logs.length>1000) logs.pop();};
-  const state=()=>({config,runtime:{activeRelays,sites:Object.fromEntries([...states].map(([id,s])=>[id,{active:s.active,lastTest:s.lastTest,successes:s.successes,failures:s.failures}])),logs},routing:{turnAffinity:{enabled:true,version:1},retry:{attemptsPerRoute:2,defaultMinutes:10,heartbeatMs:15000},adaptive:adaptive.snapshot(config.groups.flatMap(g=>g.candidates)),persistenceError:adaptive.persistenceError},connection:{baseURL:`http://127.0.0.1:${server.address()?.port || 43127}/v1`,credentialConfigured:false}});
+  const state=()=>({config,runtime:{activeRelays,sites:Object.fromEntries([...states].map(([id,s])=>[id,{active:s.active,lastTest:s.lastTest,successes:s.successes,failures:s.failures}])),pending:Array.from(pendingRelays.values()).reverse(),logs},routing:{turnAffinity:{enabled:true,version:1},retry:{attemptsPerRoute:2,defaultMinutes:10,heartbeatMs:15000},adaptive:adaptive.snapshot(config.groups.flatMap(g=>g.candidates)),persistenceError:adaptive.persistenceError},connection:{baseURL:`http://127.0.0.1:${server.address()?.port || 43127}/v1`,credentialConfigured:false}});
   async function save(next) {
     const checked=validateConfig(next);
     const task=saving.catch(()=>{}).then(async()=>{await mkdir(dataDir,{recursive:true}); const tmp=configFile+'.tmp'; await writeFile(tmp,JSON.stringify(checked,null,2),'utf8'); await rename(tmp,configFile); config=checked;}); saving=task; await task;
@@ -198,7 +198,7 @@ export async function createApp({dataDir=defaultDataDir,authResolver=resolveSite
     if(body.stream!==undefined && typeof body.stream!=='boolean') throw new HttpError(400,'stream 应为布尔值');
     const clientController=new AbortController(); res.on('close',()=>{if(!res.writableFinished) clientController.abort();});
     const requestId=randomBytes(6).toString('hex'); const attempts=[]; const started=Date.now(); let lastStatus=503,terminalStatus=null;
-    const affinity=body.prompt_cache_key || req.headers['session_id'] || req.headers['x-session-id'] || req.headers['x-session-affinity'];
+    const affinity=body.prompt_cache_key || req.headers['session-id'] || req.headers['session_id'] || req.headers['x-session-id'] || req.headers['x-session-affinity'];
     const sessionKey=adaptive.sessionKey(affinity?`${group.id}\0${protocol}\0${affinity}`:null);
     const opaque=!!(body.previous_response_id || body.conversation || Array.isArray(body.input)&&body.input.some(item=>item?.type==='item_reference'));
     const turn=affinity&&!opaque?turnIdentity(body,req.headers,protocol):null;
@@ -210,6 +210,13 @@ export async function createApp({dataDir=defaultDataDir,authResolver=resolveSite
     const turnCandidate=turnPin?weighted.find(c=>c.siteId===turnPin.siteId&&c.model===turnPin.model):null;
     const routeCandidates=opaque?(pinnedCandidate?[pinnedCandidate]:pinned?[]:group.candidates.slice(0,1)):turnCandidate?[turnCandidate,...weighted.filter(c=>c!==turnCandidate)]:weighted;
     const retry=createRetry({minutes:group.retryMinutes,client:clientController.signal,res,stream:body.stream,protocol,requestId,started},retryTiming);
+    // Keep retry history visible even if the caller disconnects during backoff.
+    const log={id:requestId,alias:group.alias,startedAt:new Date(started).toISOString(),pending:true,attempts};
+    pendingRelays.set(requestId,log);
+    const finishLog=fields=>{
+      pendingRelays.delete(requestId);
+      record({id:requestId,alias:group.alias,latencyMs:Date.now()-started,attempts,...fields});
+    };
     activeRelays++;
     try {
       routes: for(const {candidate,wait} of retry.routes(routeCandidates)) {
@@ -287,6 +294,13 @@ export async function createApp({dataDir=defaultDataDir,authResolver=resolveSite
             }
           };
           let prepared=continuationRequest?.due?await compact('接近100次请求上限'):(continuationRequest?.apply() || {body,headers:{}});
+          // Preserve only session fields already present in the outgoing request body.
+          const cacheKey=prepared.body.prompt_cache_key;
+          if(protocol==='responses' && typeof cacheKey==='string' && /^[A-Za-z0-9._:-]{1,128}$/.test(cacheKey)) {
+            for(const name of ['session-id','x-client-request-id']) {
+              if(req.headers[name]===cacheKey)prepared.headers[name]??=cacheKey;
+            }
+          }
           startFirstOutput();
           continuationRequest?.attempted();
           response=await upstream(site,candidate.model,prepared.body,signal,prepared.headers,{kind:'relay',clientSignal:clientController.signal}); upstreamStatus=response.status;receivedUpstream=true;
@@ -341,11 +355,14 @@ export async function createApp({dataDir=defaultDataDir,authResolver=resolveSite
           runtimeFor(site.id).successes++; runtimeFor(site.id).coolUntil=0;
           adaptive.record(site.id,candidate.model,{success:true,latencyMs:Date.now()-stepStart,firstOutputMs});adaptive.pin(sessionKey,site.id,candidate.model);adaptive.pin(turnKey,site.id,candidate.model);
           attempts.push({siteId:site.id,model:candidate.model,status:200,latencyMs:Date.now()-stepStart,reason:'成功'});
-          record({id:requestId,alias:group.alias,ok:true,siteId:site.id,model:candidate.model,latencyMs:Date.now()-started,attempts}); return;
+          finishLog({ok:true,siteId:site.id,model:candidate.model}); return;
         } catch(e) {
           if(firstOutputTimedOut) e=new HttpError(504,`首输出等待超过 ${Math.round(firstOutputLimit/1000)} 秒`);
           metrics.error(response);
-          if(clientController.signal.aborted && !upstreamStreamError)return;
+          if(clientController.signal.aborted && !upstreamStreamError && !siteTimedOut) {
+            attempts.push({siteId:site.id,model:candidate.model,status:0,cancelled:true,latencyMs:Date.now()-stepStart,reason:'客户端已断开，停止转发'});
+            return;
+          }
           if(retry.signal.aborted && !committed) {
             attempts.push({siteId:site.id,model:candidate.model,status:504,latencyMs:Date.now()-stepStart,reason:'自动重试时间已用完'});
             lastStatus=504;break routes;
@@ -354,7 +371,7 @@ export async function createApp({dataDir=defaultDataDir,authResolver=resolveSite
           const penalize=siteTimedOut || firstOutputTimedOut || (e.upstreamHttpStatus!==undefined?penalizedStatus(e.upstreamHttpStatus):!!e.upstreamFailure || receivedUpstream && upstreamStatus<400 && !e.continuation);if(penalize)failed(site);adaptive.record(site.id,candidate.model,{success:false,latencyMs:Date.now()-stepStart,penalize});if(penalize)adaptive.forget(sessionKey,site.id,candidate.model);
           adaptive.forget(turnKey,site.id,candidate.model);
           attempts.push({siteId:site.id,model:candidate.model,status:e.status || 0,latencyMs:Date.now()-stepStart,reason:committed?(e instanceof HttpError?`${e.message}，未重发`:'输出中断，未重发'):(e instanceof HttpError || e.continuation?e.message:'连接失败或请求超时')});
-          if(committed) {record({id:requestId,alias:group.alias,ok:false,latencyMs:Date.now()-started,attempts}); if(!res.destroyed)res.destroy(); return;}
+          if(committed) {finishLog({ok:false}); if(!res.destroyed)res.destroy(); return;}
           if(e.upstreamHttpStatus && !site.retryStatuses.includes(e.upstreamHttpStatus)) {
             terminalStatus=e.upstreamHttpStatus;break routes;
           }
@@ -366,11 +383,14 @@ export async function createApp({dataDir=defaultDataDir,authResolver=resolveSite
         } finally {clearTimeout(firstOutputTimer);continuationRequest?.close();clearTimeout(timer);slot.release();}
       }
       if(clientController.signal.aborted)return;
-      record({id:requestId,alias:group.alias,ok:false,latencyMs:Date.now()-started,attempts});
+      finishLog({ok:false});
       if(terminalStatus!==null)retry.finish(terminalStatus,{message:`上游线路拒绝请求（HTTP ${terminalStatus}），已按本站策略停止重试`,type:'upstream_rejected',request_id:requestId});
       else if(opaque && routeCandidates.length===1 && attempts.some(a=>a.siteId===routeCandidates[0].siteId && a.status>=400 && a.status<=599))retry.finish(lastStatus,{message:`固定会话线路拒绝请求（HTTP ${lastStatus}），未跨站重试`,type:'pinned_upstream_rejected',request_id:requestId});
       else retry.finish(503,{message:retry.expired?'自动重试时间已用完':'当前分组没有可用线路，请查看管理页尝试记录',type:'route_pool_unavailable',request_id:requestId,last_upstream_status:lastStatus>=400&&lastStatus<=599?lastStatus:null});
-    } finally {retry.stop();activeRelays--;}
+    } finally {
+      retry.stop();activeRelays--;
+      if(pendingRelays.has(requestId))finishLog({ok:false,cancelled:clientController.signal.aborted});
+    }
   }
   const server=http.createServer(async(req,res)=>{
     try {
