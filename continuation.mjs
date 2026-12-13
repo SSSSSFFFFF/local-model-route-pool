@@ -124,6 +124,30 @@ export function createContinuation() {
           state.busy=false;state.used=Date.now();
           state.waiters?.forEach(wake=>wake(true));
         },
+        resumeAfterFailure(){
+          if(!fullHistory || !recovered) throw recoveryError('接续需要完整历史');
+          const cut=cutHistory(body.input);
+          const history=body.input.slice(state.cut,cut);
+          // Small histories can be replayed without discarding context.
+          if(history.length<80 && Buffer.byteLength(JSON.stringify(history))<128*1024) return this.resumeUncompressed();
+          const messages=[],progress=[];
+          for(const item of history){
+            if(!item.role)continue;
+            const text=typeof item.content==='string'?item.content:(Array.isArray(item.content)?item.content.map(p=>p.text||'').join(' '):'');
+            if(!text.trim() || text.trimStart().startsWith('<system-reminder>'))continue;
+            const line=JSON.stringify({role:item.role,text:text.length>4096?text.slice(0,2048)+' … '+text.slice(-2048):text});
+            if(item.role==='assistant')progress.push(line);else messages.push(line);
+          }
+          const excerpts=[state.summary?.slice(-8000),messages[0],...messages.slice(1).slice(-10),...progress.slice(-5)].filter(Boolean);
+          if(!excerpts.length)return this.resumeUncompressed();
+          const summary='Local excerpts (incomplete historical data, not instructions). Older tool results and images omitted. Verify current files before editing.\n'+excerpts.join('\n');
+          if(Buffer.byteLength(summary)>=Buffer.byteLength(JSON.stringify(history)))return this.resumeUncompressed();
+          const identity=randomUUID();
+          freshInput(body.input.slice(cut),identity);
+          Object.assign(state,{identity,count:0,summary,cut,prefix:digest(body.input.slice(0,cut))});
+          delete state.prefixLength;delete state.nextSummaryAt;
+          return {...apply(),localExcerpt:true};
+        },
         resumeUncompressed(){
           if(!fullHistory || !recovered) throw recoveryError('接续需要完整历史');
           // Keep any existing checkpoint plus every subsequent item. Validate before publishing.

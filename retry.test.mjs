@@ -48,6 +48,13 @@ test('retry: preserve matching Responses session headers only',async t=>{
   }
 });
 
+test('retry: explicit client refusal stops early without exposing response text',async t=>{
+  const {send,calls,app}=await fixture(t,res=>res.writeHead(403).end(JSON.stringify({error:{code:'client_not_allowed',message:'private detail'}})),{timing:{windowMs:500}});
+  const response=await send();assert.equal(response.status,403);await response.text();
+  assert.equal(calls.length,1);const [log]=app.state().runtime.logs;
+  assert.match(log.attempts[0].reason,/client_not_allowed/);assert.doesNotMatch(JSON.stringify(log),/private detail/);
+});
+
 test('retry: default policy, per-group limits and persistence',async t=>{
   const {app,config,base,dataDir}=await fixture(t,ok);
   assert.deepEqual(backoffMs,[3000,5000,10000,20000,30000]);

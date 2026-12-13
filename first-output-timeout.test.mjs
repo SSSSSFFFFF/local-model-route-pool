@@ -36,7 +36,7 @@ test('接续: 取消等待释放队列位置，其他会话不受阻塞',async()
   assert.equal(await last,true);
 });
 
-for(const scenario of ['slow','timeout','unavailable','forbidden','after-summary-403']) {
+for(const scenario of ['slow','timeout','large-timeout','unavailable','forbidden','after-summary-403']) {
  test(`接续: ${scenario} 时的首输出计时、历史与同会话等待`,async()=>withApp(async({mock,make})=>{
   const seen=[];
   const started=Promise.withResolvers();
@@ -44,7 +44,7 @@ for(const scenario of ['slow','timeout','unavailable','forbidden','after-summary
   const summarize=async signal=>{
     summaries++;
     started.resolve();
-    if(scenario==='timeout') await new Promise(resolve=>signal.addEventListener('abort',resolve,{once:true}));
+    if(scenario.endsWith('timeout')) await new Promise(resolve=>signal.addEventListener('abort',resolve,{once:true}));
     if(scenario==='slow') await new Promise(resolve=>setTimeout(resolve,1150));
     if(scenario==='forbidden') return {error:'response',status:403};
     if(scenario==='unavailable') return {error:'response',status:503};
@@ -75,6 +75,7 @@ for(const scenario of ['slow','timeout','unavailable','forbidden','after-summary
   const app=await make({sites:[site],groups:[{id:'g',name:'g',alias:'pool',candidates:[{siteId:'one',model:'m'}]}]},
     {dshRequest:(_,ctx)=>summarize(ctx.signal),retryTiming:{steps:[30],windowMs:scenario==='forbidden'?450:6000}});
   const input=Array.from({length:['unavailable','after-summary-403'].includes(scenario)?80:12},(_,i)=>({role:'user',content:'history '+i}));
+  if(scenario==='large-timeout')input.splice(1,0,{role:'assistant',content:'progress '.repeat(20000)});
   input.push({type:'function_call',call_id:'c',name:'read',arguments:'{}'},{type:'function_call_output',call_id:'c',output:'result'});
   const send=history=>fetch(endpoint(app.server)+'/responses',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({input:history,model:'pool',stream:true,prompt_cache_key:'same'})});
   const first=send(input);
@@ -100,7 +101,13 @@ for(const scenario of ['slow','timeout','unavailable','forbidden','after-summary
   assert.equal(seen.at(-1).prompt_cache_key,resumed.prompt_cache_key);
   assert.equal(seen.at(-1).input.at(-1).content,'next');
   assert.equal(resumed.input.at(-1).call_id,resumed.input.at(-2).call_id);
-  if(scenario==='slow' || scenario==='after-summary-403') assert.match(resumed.input[0].content[0].text,/saved details/);
+  if(scenario==='large-timeout'){
+    assert.match(resumed.input[0].content[0].text,/Local excerpts.*?/);
+    assert.match(resumed.input[0].content[0].text,/history 0/);
+    assert.ok(JSON.stringify(resumed.input).length<10000);
+    assert.deepEqual(seen.at(-1).input.slice(0,-1),resumed.input);
+    assert.deepEqual(app.state().runtime.logs[1].attempts.map(a=>a.status),[400,504,200]);
+  } else if(scenario==='slow' || scenario==='after-summary-403') assert.match(resumed.input[0].content[0].text,/saved details/);
   else {
     assert.deepEqual(resumed.input.slice(0,-2),input.slice(0,-2));
     assert.ok(app.state().runtime.logs.some(row=>row.attempts.some(a=>a.status===(scenario==='timeout'?504:503)&&a.reason.includes('保留历史'))));

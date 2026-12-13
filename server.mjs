@@ -71,6 +71,22 @@ async function jsonBody(req, limit=16*1024*1024) {
 function send(res,status,data) {if(res.headersSent || res.destroyed) return; res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'}); res.end(JSON.stringify(data));}
 function joinEndpoint(base,protocol) {return `${base.replace(/\/$/,'')}/${protocol==='responses'?'responses':'chat/completions'}`;}
 
+// Classify only documented codes. Never expose arbitrary upstream messages.
+const knownCodes=new Set(['client_not_allowed','context_length_exceeded','invalid_request_error','session_turn_limit_exceeded','invalid_prompt','invalid_image','invalid_value','unsupported_parameter','invalid_tool_call','upstream_error','permission_denied','model_not_found','rate_limit_exceeded']);
+async function rejectionCode(response){
+  if(![400,403].includes(response.status) || !response.body || response.bodyUsed)return '';
+  const reader=response.body.getReader();const parts=[];let size=0;
+  try {
+    while(true){
+      const {done,value}=await reader.read();if(done)break;
+      size+=value.length;if(size>16384)return '';parts.push(value);
+    }
+    const data=JSON.parse(Buffer.concat(parts).toString('utf8'));
+    const code=[data?.error?.code,data?.code,data?.error?.type,data?.type].find(c=>knownCodes.has(c));
+    return code || '';
+  }catch{return '';}finally{await reader.cancel().catch(()=>{});reader.releaseLock();}
+}
+
 function observeSse(protocol) {
   const decoder=new TextDecoder(); let pending=''; let meaningful=false; let completed=false; let firstOutputAt=null;
   const toolCalls=new Map();
@@ -288,8 +304,8 @@ export async function createApp({dataDir=defaultDataDir,authResolver=resolveSite
                 if(timeout.aborted) throw Object.assign(new HttpError(504,'自动摘要超时'),{upstreamFailure:true});
                 throw error;
               }
-              const prepared=continuationRequest.resumeUncompressed();
-              attempts.push({siteId:site.id,model:candidate.model,status,latencyMs:Date.now()-summaryStart,reason:timeout.aborted?'自动摘要超时，保留历史接续':'自动摘要失败，保留历史接续'});
+              const prepared=continuationRequest.resumeAfterFailure();
+              attempts.push({siteId:site.id,model:candidate.model,status,latencyMs:Date.now()-summaryStart,reason:(timeout.aborted?'自动摘要超时':'自动摘要失败')+(prepared.localExcerpt?'，使用本地摘录接续':'，保留历史接续')});
               return prepared;
             }
           };
@@ -304,9 +320,9 @@ export async function createApp({dataDir=defaultDataDir,authResolver=resolveSite
           startFirstOutput();
           continuationRequest?.attempted();
           response=await upstream(site,candidate.model,prepared.body,signal,prepared.headers,{kind:'relay',clientSignal:clientController.signal}); upstreamStatus=response.status;receivedUpstream=true;
+          let code=await rejectionCode(response);
           if(response.status===400 && continuationRequest && !continuationRequest.recovered) {
-            const errorBody=await boundedJson(response);
-            if(isTurnLimit(errorBody)) {
+            if(isTurnLimit({code})) {
               attempts.push({siteId:site.id,model:candidate.model,status:400,reason:'会话达到100次上限，尝试摘要接续'});
               prepared=await compact('上游会话已触顶');
               startFirstOutput();
@@ -317,11 +333,12 @@ export async function createApp({dataDir=defaultDataDir,authResolver=resolveSite
           if(!response.ok) {
             await response.body?.cancel();
             lastStatus=response.status;
+            if(!response.bodyUsed)code=await rejectionCode(response);
             const penalize=penalizedStatus(response.status);if(penalize)failed(site);adaptive.record(site.id,candidate.model,{success:false,latencyMs:Date.now()-stepStart,penalize});if(penalize)adaptive.forget(sessionKey,site.id,candidate.model);
             adaptive.forget(turnKey,site.id,candidate.model);
-            attempts.push({siteId:site.id,model:candidate.model,status:response.status,latencyMs:Date.now()-stepStart,reason:`HTTP ${response.status}`});
+            attempts.push({siteId:site.id,model:candidate.model,status:response.status,latencyMs:Date.now()-stepStart,reason:`HTTP ${response.status}`+(code?' · '+code:'')});
             // Retry rules belong to each site. A non-retryable request failure ends the attempt chain.
-            if(!site.retryStatuses.includes(response.status)){terminalStatus=response.status;break routes;}
+            if(!site.retryStatuses.includes(response.status) || code==='client_not_allowed' || code==='permission_denied'){terminalStatus=response.status;break routes;}
             retry.failed({status:response.status,after:retryAfterMs(response.headers.get('retry-after'))});
             continue;
           }
