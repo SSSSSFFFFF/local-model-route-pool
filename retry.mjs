@@ -29,7 +29,7 @@ export function createRetry({minutes,client,res,stream,protocol,requestId,starte
   const blockedUntil=new Map();
   let outcome=null;
   function failed({status,after=0,busy=false}={}) {
-    outcome={transient:busy || status===408 || status===429 || [500,502,503,504].includes(status),after,busy};
+    outcome={transient:busy || [403,408,429,500,502,503,504].includes(status),after,busy};
   }
   async function waitUntil(due) {
     try {

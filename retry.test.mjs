@@ -73,12 +73,33 @@ test('retry: 429 can use another site immediately without retrying a blocked sit
   assert.equal((await send()).status,200);assert.deepEqual(calls.map(c=>c.url),['/s0/responses','/s1/responses']);
 });
 
-for(const [status,group,site,expected,count] of [[403,{},{},503,2],[403,{},{retryStatuses:[]},403,1],[400,{},{},400,1],[503,{retryMinutes:0},{},503,2]]) {
+for(const [status,group,site,expected,count] of [[401,{},{},503,2],[403,{retryMinutes:0},{},503,2],[403,{},{retryStatuses:[]},403,1],[400,{},{},400,1],[503,{retryMinutes:0},{},503,2]]) {
   test(`retry: bounded HTTP ${status} with ${count} attempts`,async t=>{
     const {send,calls}=await fixture(t,res=>fail(res,status),{group,site});
     const response=await send();assert.equal(response.status,expected);await response.json();assert.equal(calls.length,count);
   });
 }
+
+test('retry: configured 403 recovers after timeout and socket failure on the same stream',async t=>{
+  const {app,send,calls}=await fixture(t,(res,n)=>{
+    if(n===1)return; // the first-output timer cancels this request
+    if(n===2)return res.destroy();
+    if(n<=4)return fail(res,403);
+    res.writeHead(200,{'content-type':'text/event-stream'}).end(delta+done);
+  },{site:{firstOutputTimeoutMs:1000},timing:{heartbeatMs:100,windowMs:4000}});
+  const body=await (await send(true)).text();
+  assert.match(body,/^: keep-alive/);assert.equal(body.replaceAll(': keep-alive\n\n',''),delta+done);
+  assert.deepEqual(app.state().runtime.logs[0].attempts.map(a=>a.status),[504,0,403,403,200]);
+  assert.ok(calls[4].time-calls[3].time>=55);
+});
+
+test('retry: persistent 403 stops at the original deadline',async t=>{
+  const {send,calls,app}=await fixture(t,res=>fail(res,403),{timing:{windowMs:350,steps:[50,75,500]}});
+  const started=Date.now();const result=await send();const {error}=await result.json();
+  assert.equal(result.status,503);assert.equal(error.last_upstream_status,403);
+  assert.match(error.message,/时间已用完/);assert.ok(Date.now()-started>=345);
+  assert.equal(calls.length,3);assert.equal(app.state().runtime.activeRelays,0);
+});
 
 for(const protocol of ['responses','chat'])test(`retry: ${protocol} error after heartbeat respects deadline and Retry-After`,async t=>{
   const {send,calls,app}=await fixture(t,res=>fail(res,429,{'retry-after':'99999999999'}),{protocol,timing:{windowMs:150,heartbeatMs:10}});

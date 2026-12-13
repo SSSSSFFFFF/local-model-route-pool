@@ -98,7 +98,7 @@ Only attributable upstream network/stream failures and selected HTTP errors (inc
 
 ### Server-side retries
 
-Set `retryMinutes` in the group editor (0–60 whole minutes, default 10). Zero disables extended retries and allows up to two attempts per route. Until the first usable output, network failures, timeouts, local capacity limits and configured 408/429/500/502/503/504 errors use per-route delays of 3, 5, 10, 20 and then 30 seconds. A longer `Retry-After` takes precedence. Configured 401/403 retries remain bounded. Repeated calls may incur charges.
+Set `retryMinutes` in the group editor (0–60 whole minutes, default 10). Zero disables extended retries and allows up to two attempts per route. Until the first usable output, network failures, timeouts, local capacity limits and configured 403/408/429/500/502/503/504 errors use per-route delays of 3, 5, 10, 20 and then 30 seconds. A longer `Retry-After` takes precedence. A 403 shares the original retry deadline even after a timeout. Configured 401 retries remain limited to two attempts per route. Repeated calls may incur charges.
 
 While waiting, the gateway sends SSE comments or HTTP 102 every 15 seconds. After the first SSE heartbeat, terminal errors are reported as SSE events. Clients may still time out. Disconnecting cancels waits and upstream work. A live stream keeps its site timeout and is never replayed.
 
@@ -233,7 +233,7 @@ TTFT 因子 = clamp(sqrt(30 秒 / TTFT), 0.4, 2)
 
 在「路由分组 → 编辑路由分组」设置「自动重试时限（分钟）」即可调整每组的 `retryMinutes`。默认 10 分钟，可填 0–60 的整数。填 0 关闭持续等待，每条线路最多尝试两次。重试可能额外计费。
 
-- 从收到请求到首次有效输出，连接失败、超时和站点允许重试的 408、429、500、502、503、504 按线路等待 3、5、10、20、30 秒，此后每次等待 30 秒。`Retry-After` 指定更长时间时按该时间等待。并发或 RPM 暂满时重新检查，等待期间释放站点并发。401、403 仅按站点配置有限重试。
+- 从收到请求到首次有效输出，连接失败、超时和站点允许重试的 403、408、429、500、502、503、504 按线路等待 3、5、10、20、30 秒，此后每次等待 30 秒。`Retry-After` 指定更长时间时按该时间等待。并发或 RPM 暂满时重新检查，等待期间释放站点并发。403 与之前的超时或连接失败共用同一个重试窗口。401 仍只按站点配置有限重试。
 - 每 15 秒发送一次心跳。流式请求使用 SSE 注释，发过心跳后若最终失败，会发送 SSE 错误事件。非流式请求使用 HTTP 102。客户端仍可能自行超时或断开，断开后取消等待和上游请求。已经向客户端提交正文或工具调用后绝不重发，站点自身的总超时仍有效。
 
 管理页可逐站设置 `firstOutputTimeoutMs`（首输出等待，缺省90秒）。对慢或不稳定站可设30～60秒，尚未提交响应时更早换备用。实际首输出等待不超过该站整次请求的 `timeoutMs`；两项设置分别限制首输出和总时长。输出提交后仍不重发。摘要失败记录包含上游HTTP状态以便排查。
