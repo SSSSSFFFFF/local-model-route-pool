@@ -46,6 +46,76 @@ test('SSE: created之后报错或正常断流但未完成时自动换站', async
   }
 }));
 
+for(const scenario of ['repeat-http','repeat-stream','retry-without-key','summary-denied','relay-denied']){
+ test(`接续: ${scenario} 不重复生成检查点或泄露上游正文`,async()=>fixture(async({mock,gateway})=>{
+  let summaries=0;const seen=[];
+  const denied={error:{code:'client_not_allowed',message:'private detail'}};
+  const limit={error:{code:'context_length_exceeded'}};
+  const upstream=await mock(async(req,res)=>{
+   const body=await readJson(req);
+   if(body.instructions?.startsWith('Summarize')){
+    summaries++;
+    return scenario==='summary-denied'?reply(res,403,denied):reply(res,200,{...success,status:'completed'});
+   }
+   seen.push(body);
+   if(scenario==='relay-denied')return reply(res,403,denied);
+   if(scenario==='repeat-http')return reply(res,400,limit);
+   if(scenario==='retry-without-key' && seen.length===2)return reply(res,503,{});
+   res.writeHead(200,{'content-type':'text/event-stream'});
+   const event=seen.length===1 || scenario==='repeat-stream'?{type:'response.failed',response:limit}:{type:'response.completed'};
+   res.end('data: '+JSON.stringify(event)+'\n\n');
+  });
+  const app=await gateway({sites:[site('one',upstream,{autoContinue:true,retryStatuses:[400,403,503]})],groups:[group(['one'],{retryMinutes:0})]},async()=>{
+   summaries++;return scenario==='summary-denied'?{error:'client_not_allowed',status:403}:{text:'OK'};
+  });
+  const input=Array.from({length:24},(_,i)=>({role:'user',content:`history ${i}`}));
+  const response=await app.request({stream:true,input});const text=await response.text();
+  assert.equal(summaries,scenario==='relay-denied'?0:1);
+  if(scenario.endsWith('denied')){
+   assert.equal(response.status,403);assert.match(text,/client_not_allowed/);assert.doesNotMatch(text,/private detail/);
+   assert.equal(seen.length,1);
+  }else if(scenario==='retry-without-key'){
+   assert.equal(response.status,200);assert.equal(seen.length,3);assert.deepEqual(seen[2],seen[1]);assert.equal(seen[2].input.length,9);
+  }else{
+   assert.equal(response.status,400);assert.equal(seen.length,2);assert.match(text,/context_length_exceeded/);
+  }
+ }));
+}
+
+for(const scenario of ['usage','limit-stream','limit-http','denied','long-input']){
+ test(`接续: ${scenario} 只在需要时摘要，拒绝码脱敏`,async()=>fixture(async({mock,gateway})=>{
+  const seen=[];let summaries=0;
+  const upstream=await mock(async(req,res)=>{
+   const body=await readJson(req);
+   if(body.instructions?.startsWith('Summarize')){summaries++;return reply(res,200,{...success,status:'completed'});}
+   seen.push({body,headers:req.headers});
+   if(scenario==='limit-http' && seen.length===1)return reply(res,400,{error:{code:'context_length_exceeded'}});
+   res.writeHead(200,{'content-type':'text/event-stream'});
+   const error={code:scenario==='denied'?'client_not_allowed':'context_length_exceeded',message:'private upstream message'};
+   const event=seen.length===1 && ['limit-stream','denied'].includes(scenario)
+    ?{type:'response.failed',response:{error}}
+    :{type:'response.completed',response:{usage:{input_tokens:scenario==='usage'&&seen.length===1?100000:300}}};
+   res.end('data: '+JSON.stringify(event)+'\n\n');
+  });
+  const app=await gateway({sites:[site('one',upstream,{autoContinue:true})],groups:[group(['one'],{retryMinutes:0})]},async()=>{summaries++;return {text:'OK'};});
+  const input=Array.from({length:24},(_,i)=>({role:i%2?'assistant':'user',content:`history ${i}`}));
+  if(scenario==='long-input')input[1].content=' sample'.repeat(101000);
+  const send=()=>app.request({stream:true,input,prompt_cache_key:'old'});
+  const first=await send();await first.text();
+  if(scenario==='denied'){
+   assert.equal(first.status,403);assert.equal(seen.length,1);assert.equal(summaries,0);
+   const log=JSON.stringify(app.state().runtime.logs);assert.match(log,/client_not_allowed/);assert.doesNotMatch(log,/private upstream message/);return;
+  }
+  assert.equal(first.status,200);
+  input.push({role:'user',content:'continue'});
+  const follow=await send();assert.equal(follow.status,200);await follow.text();
+  assert.equal(summaries,1);assert.equal(seen.length,scenario.startsWith('limit')?3:2);
+  assert.notEqual(seen.at(-1).body.prompt_cache_key,'old');assert.equal(seen.at(-1).body.input.at(-1).content,'continue');
+  assert.ok(seen.at(-1).body.input.length<=10);
+  if(scenario==='long-input')assert.match(app.state().runtime.logs.at(-1).attempts[0].reason,/10 万 tokens/);
+ }));
+}
+
 test('接续: 触顶后摘要重试且后续历史使用检查点，失败则换站', async () => fixture(async ({mock,gateway}) => {
   for(const failSummary of [false,true]) {
     const seen=[];let backupCalls=0;
@@ -68,7 +138,8 @@ test('接续: 触顶后摘要重试且后续历史使用检查点，失败则换
     assert.notEqual(seen[1].body.prompt_cache_key,'client-session');
     if(failSummary) {assert.equal(seen.length,4);assert.equal(app.state().runtime.logs[0].attempts.at(-1).siteId,'b');continue;}
     const recovered=seen[2];
-    assert.equal(recovered.headers.session_id,recovered.body.prompt_cache_key);
+    assert.equal(recovered.headers.session_id,undefined);
+    assert.equal(recovered.headers['x-session-affinity'],undefined);
     assert.notEqual(recovered.body.prompt_cache_key,seen[1].body.prompt_cache_key);
     assert.match(recovered.body.input[0].content[0].text,/Checkpoint/);
     const call=recovered.body.input.find(item=>item.type==='function_call');

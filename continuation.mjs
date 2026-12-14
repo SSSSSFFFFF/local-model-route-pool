@@ -1,5 +1,26 @@
 import {createHash, randomUUID} from 'node:crypto';
 
+import {countTokens,setMergeCacheSize} from 'gpt-tokenizer/encoding/o200k_base';
+
+// Never retain fragments of user prompts in the tokenizer's process-wide BPE cache.
+setMergeCacheSize(0);
+const tokenLimit=100_000;
+const tokenOptions={disallowedSpecial:new Set()};
+function estimatedTokens(value,stopAt=tokenLimit) {
+  if(value==null)return 0;
+  let images=0;
+  const text=JSON.stringify(value,(key,item)=>{
+    if(key==='encrypted_content')return undefined;
+    if(item?.type==='input_image' && item.image_url){images+=item.detail==='low'?85:1024;return null;}
+    if(typeof item==='string' && item.startsWith('data:') && item.includes(';base64,'))return null;
+    return item;
+  });
+  // Bound each BPE pass, including very long uninterrupted tool output.
+  let total=images;
+  for(let i=0;i<text.length && total<stopAt;i+=4096)total+=countTokens(text.slice(i,i+4096),tokenOptions);
+  return total;
+}
+
 const digest=value=>createHash('sha256').update(typeof value==='string'?value:JSON.stringify(value)).digest('hex');
 const affinityHeaders=['session-id','session_id','x-session-id','x-session-affinity','x-client-request-id'];
 const limit=90;
@@ -34,15 +55,14 @@ function historyCounts(input,start=0) {
 }
 
 // Cut only between complete call/result pairs; keep recent input verbatim in meaning.
-function cutHistory(input) {
+function cutHistory(input,start=0) {
   const pending=new Set(); let cut=0;
-  for(let i=0;i<input.length;i++) {
+  for(let i=start;i<input.length-8;i++) {
     const item=input[i];
     if(item.type==='function_call') pending.add(item.call_id);
     if(item.type==='function_call_output') pending.delete(item.call_id);
-    if(!pending.size && i<input.length-8) cut=i+1;
+    if(!pending.size) cut=i+1;
   }
-  if(!cut) throw recoveryError('没有足够的完整历史可摘要，已保留原请求并换备用线路');
   return cut;
 }
 
@@ -126,18 +146,36 @@ export function createContinuation() {
       state.used=Date.now();state.busy=true;
       if(key){sessions.delete(key);sessions.set(key,state);}
       let recovered=false;
+      const cut=fullHistory?cutHistory(body.input,state.cut):0;
+      const trigger=()=>{
+        if(!cut)return '';
+        if(key && state.count>=limit)return '本站累计 90 次请求';
+        const {users,steps}=historyCounts(body.input,state.cut);
+        if(steps>=(state.nextSummaryAt?.steps??limit))return '跨站历史达到 90 步';
+        if(users>=(state.nextSummaryAt?.users??historyLimit))return '历史达到 80 条用户消息';
+        if(state.nextSummaryAt?.tokensFrom && cut<=state.nextSummaryAt.tokensFrom)return '';
+        if(state.largeInput && state.largeInput.length<=body.input.length &&
+          digest(body.input.slice(0,state.largeInput.length))===state.largeInput.prefix)return '上次输入达到 10 万 tokens';
+        // Only estimate the effective prompt. Skip the already condensed prefix.
+        const history=body.input.slice(state.nextSummaryAt?.tokensFrom??state.cut);
+        const tokens=estimatedTokens({instructions:body.instructions,tools:body.tools,summary:state.summary,input:history});
+        return tokens>=tokenLimit?'预计输入达到 10 万 tokens':'';
+      };
       const apply=()=>{
         if(!state.identity)return {body,headers:{}};
         const tail=freshInput(body.input.slice(state.cut),state.identity);
         const input=state.summary?[{role:'user',content:[{type:'input_text',text:'Conversation checkpoint (reference summary of earlier history):\n'+state.summary}]},...tail]:tail;
-        return {body:{...body,input,prompt_cache_key:state.identity,store:false},headers:Object.fromEntries(affinityHeaders.map(name=>[name,state.identity]))};
+        const source=body.prompt_cache_key || headers['session-id'] || headers['session_id'] || headers['x-session-id'] || headers['x-session-affinity'];
+        const matched=affinityHeaders.filter(name=>source && headers[name]===source);
+        return {body:{...body,input,prompt_cache_key:state.identity,store:false},headers:Object.fromEntries(matched.map(name=>[name,state.identity]))};
       };
       return {
-        get due(){
-          if(!fullHistory)return false;
-          if(key && state.count>=limit)return true;
-          const {users,steps}=historyCounts(body.input,state.cut);
-          return users>=(state.nextSummaryAt?.users??historyLimit) || steps>=(state.nextSummaryAt?.steps??limit);
+        get due(){return Boolean(trigger());},
+        get reason(){return trigger();},
+        get canCompact(){return Boolean(cut) && !recovered;},
+        recordUsage(usage){
+          if(!key || !fullHistory || !Number.isSafeInteger(usage?.input_tokens))return;
+          state.largeInput=usage.input_tokens>=tokenLimit?{length:body.input.length,prefix:digest(body.input)}:null;
         },
         get recovered(){return recovered;},
         apply,
@@ -148,7 +186,8 @@ export function createContinuation() {
         },
         resumeAfterFailure(){
           if(!fullHistory || !recovered) throw recoveryError('接续需要完整历史');
-          const cut=cutHistory(body.input);
+          if(!cut)throw recoveryError('没有足够的完整历史可摘要');
+          delete state.largeInput;
           const history=body.input.slice(state.cut,cut);
           // Small histories can be replayed without discarding context.
           if(history.length<80 && Buffer.byteLength(JSON.stringify(history))<128*1024) return this.resumeUncompressed();
@@ -182,14 +221,15 @@ export function createContinuation() {
             state.prefix=digest(body.input.slice(0,state.prefixLength));
           }
           const {users,steps}=historyCounts(tail);
-          state.nextSummaryAt={users:users+historyLimit,steps:steps+limit};
+          state.nextSummaryAt={users:users+historyLimit,steps:steps+limit,tokensFrom:body.input.length};
           return apply();
         },
         async compact(requestSummary) {
           if(recovered) throw recoveryError('本次请求已接续一次，停止重复摘要');
           recovered=true;
           if(body.previous_response_id || body.conversation || !Array.isArray(body.input) || body.input.some(item=>item.type==='item_reference')) throw recoveryError('自动接续需要完整历史，已保留原请求并换备用线路');
-          const cut=cutHistory(body.input);
+          if(!cut)throw recoveryError('没有足够的完整历史可摘要');
+          delete state.largeInput;
           const prefix=body.input.slice(0,cut);
           const historical=state.summary?[
             {role:'user',content:[{type:'input_text',text:'Earlier checkpoint: '+state.summary}]},

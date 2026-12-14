@@ -64,6 +64,41 @@ test('接续: 新进程按完整历史判断，排除句柄请求和未启用站
  const call=manager.open(site,{input},{});assert.equal(call.due,true);call.close();
 });
 
+test('接续: 首次收到不足90步的长历史时压缩，匹配会话头并复用摘要',async()=>{
+ const manager=createContinuation();
+ const input=toolHistory(40);
+ input[2].arguments=' sample'.repeat(101000);
+ const body={input,prompt_cache_key:'old'};
+ const headers={'session-id':'old','x-client-request-id':'old','x-session-id':'other'};
+ const call=manager.open(site,body,headers);
+ assert.match(call.reason,/10 万 tokens/);
+ const prepared=await call.compact(summary);call.close();
+ const key=prepared.body.prompt_cache_key;
+ assert.deepEqual(prepared.headers,{'session-id':key,'x-client-request-id':key});
+ assert.ok(prepared.body.input.length<20);
+ const follow=manager.open(site,{...body,input:[...input,{role:'user',content:'continue'}]},headers);
+ assert.equal(follow.due,false);assert.equal(follow.apply().body.prompt_cache_key,key);follow.close();
+});
+
+test('接续: 图片编码和加密推理不按文本计数，工具定义与系统提示计入估算',()=>{
+ const manager=createContinuation(),input=toolHistory(5);
+ input.push({role:'user',content:[{type:'input_image',image_url:'data:image/png;base64,'+'ABCD'.repeat(200000)}]},
+   {type:'reasoning',encrypted_content:' ignored'.repeat(100000)});
+ const small=manager.open(site,{input},{});assert.equal(small.due,false);small.close();
+ const large=manager.open(site,{input,tools:[{description:' tool'.repeat(55000)}],instructions:' system'.repeat(50000)},{});
+ assert.equal(large.due,true);large.close();
+ const noCut=manager.open(site,{input:[{role:'user',content:' huge'.repeat(110000)}]},{});
+ assert.equal(noCut.due,false);noCut.close();
+});
+
+test('接续: 上游报告达到10万输入只作用于同一历史分支',()=>{
+ const manager=createContinuation(),input=toolHistory(10);
+ const open=items=>manager.open(site,{input:items,prompt_cache_key:'report'},{});
+ const call=open(input);call.recordUsage({input_tokens:100000});call.close();
+ const other=open([{role:'user',content:'other'},...input]);assert.equal(other.due,false);other.close();
+ const follow=open([...input,{role:'user',content:'next'}]);assert.match(follow.reason,/上次输入/);follow.close();
+});
+
 test('接续: 原样保留历史后下一步不重复触发同一段摘要',async()=>{
  const manager=createContinuation();
  const open=n=>manager.open(site,{input:toolHistory(n),prompt_cache_key:'resume'},{});

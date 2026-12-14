@@ -10,6 +10,11 @@
     "test": "node --test gateway.test.mjs adaptive.test.mjs adaptive-route.test.mjs turn-routing.test.mjs continuation.test.mjs metrics.test.mjs first-output-timeout.test.mjs",
     "release:prepare": "node scripts/prepare-release.mjs"
   },
-  "dependencies": {"yaml": "^2.8.1"},
-  "engines": {"node": ">=22"}
+  "dependencies": {
+    "gpt-tokenizer": "4.1.2",
+    "yaml": "^2.8.1"
+  },
+  "engines": {
+    "node": ">=22"
+  }
 }

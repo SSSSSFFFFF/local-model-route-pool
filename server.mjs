@@ -73,6 +73,9 @@ function joinEndpoint(base,protocol) {return `${base.replace(/\/$/,'')}/${protoc
 
 // Classify only documented codes. Never expose arbitrary upstream messages.
 const knownCodes=new Set(['client_not_allowed','context_length_exceeded','invalid_request_error','session_turn_limit_exceeded','invalid_prompt','invalid_image','invalid_value','unsupported_parameter','invalid_tool_call','upstream_error','permission_denied','model_not_found','rate_limit_exceeded']);
+function safeErrorCode(data){
+  return [data?.error?.code,data?.code,data?.error?.type,data?.type].find(c=>knownCodes.has(c)) || '';
+}
 async function rejectionCode(response){
   if(![400,403].includes(response.status) || !response.body || response.bodyUsed)return '';
   const reader=response.body.getReader();const parts=[];let size=0;
@@ -82,12 +85,11 @@ async function rejectionCode(response){
       size+=value.length;if(size>16384)return '';parts.push(value);
     }
     const data=JSON.parse(Buffer.concat(parts).toString('utf8'));
-    const code=[data?.error?.code,data?.code,data?.error?.type,data?.type].find(c=>knownCodes.has(c));
-    return code || '';
+    return safeErrorCode(data);
   }catch{return '';}finally{await reader.cancel().catch(()=>{});reader.releaseLock();}
 }
 
-function observeSse(protocol) {
+function observeSse(protocol,onUsage) {
   const decoder=new TextDecoder(); let pending=''; let meaningful=false; let completed=false; let firstOutputAt=null;
   const toolCalls=new Map();
   function validateTool(item) {
@@ -124,7 +126,11 @@ function observeSse(protocol) {
         if(data==='[DONE]'){if(protocol==='chat')completed=true;continue;}
         let value; try{value=JSON.parse(data);}catch{throw new HttpError(502,'上游 SSE 数据无效');}
         const type=value.type || eventName;
-        if(value.error || value.response?.error || ['error','response.failed'].includes(type) || value.response?.status==='failed') throw new HttpError(502,'上游流返回错误');
+        if(value.error || value.response?.error || ['error','response.failed'].includes(type) || value.response?.status==='failed') {
+          const code=safeErrorCode(value.response)||safeErrorCode(value);
+          throw Object.assign(new HttpError(502,'上游流返回错误'+(code?' · '+code:'')),{streamCode:code});
+        }
+        if(type==='response.completed')onUsage?.(value.response?.usage);
         if(protocol==='responses') {
           observeTool(value,type);
           if(['response.completed','response.incomplete'].includes(type)) completed=true;
@@ -177,7 +183,7 @@ export async function createApp({dataDir=defaultDataDir,authResolver=resolveSite
     for(const [k,v] of Object.entries(transportHeaders)) headers.set(k,v);
     headers.set('Content-Type','application/json'); headers.delete('Host'); headers.delete('Content-Length');
     // Never pass client cookies, authorization, or origin to an upstream.
-    const payload=JSON.stringify({...body,...site.bodyOverrides,...(transportHeaders.session_id?{store:false}:{}),model});
+    const payload=JSON.stringify({...body,...site.bodyOverrides,...(context.continued?{store:false}:{}),model});
     const sample=metrics.begin({siteId:site.id,model,protocol:site.protocol,stream:body.stream===true,...context});
     try {return sample.wrap(await fetch(joinEndpoint(site.baseURL,site.protocol),{method:'POST',headers,body:payload,signal,redirect:'error'}));}
     catch(error){sample.error();if(!signal.aborted || !context.clientSignal?.aborted)error.upstreamFailure=true;throw error;}
@@ -213,7 +219,9 @@ export async function createApp({dataDir=defaultDataDir,authResolver=resolveSite
     if(group.protocol!==protocol) throw new HttpError(400,`此组使用 ${group.protocol==='responses'?'Responses':'Chat Completions'} 接口`);
     if(body.stream!==undefined && typeof body.stream!=='boolean') throw new HttpError(400,'stream 应为布尔值');
     const clientController=new AbortController(); res.on('close',()=>{if(!res.writableFinished) clientController.abort();});
-    const requestId=randomBytes(6).toString('hex'); const attempts=[]; const started=Date.now(); let lastStatus=503,terminalStatus=null;
+    const requestId=randomBytes(6).toString('hex'); const attempts=[]; const started=Date.now(); let lastStatus=503,terminalStatus=null,terminalCode='';
+    // A retry without a stable session key still needs the same reduced history.
+    const checkpoints=new Map();
     const affinity=body.prompt_cache_key || req.headers['session-id'] || req.headers['session_id'] || req.headers['x-session-id'] || req.headers['x-session-affinity'];
     const sessionKey=adaptive.sessionKey(affinity?`${group.id}\0${protocol}\0${affinity}`:null);
     const opaque=!!(body.previous_response_id || body.conversation || Array.isArray(body.input)&&body.input.some(item=>item?.type==='item_reference'));
@@ -276,7 +284,7 @@ export async function createApp({dataDir=defaultDataDir,authResolver=resolveSite
             if(site.rpm && state.requests.length>=site.rpm) throw new HttpError(429,'自动接续达到每分钟请求上限');
             state.requests.push(now);
           };
-          const compact=async reason=>{
+          const recover=async reason=>{
             clearTimeout(firstOutputTimer);
             signal.throwIfAborted();
             const summaryStart=Date.now();
@@ -287,7 +295,11 @@ export async function createApp({dataDir=defaultDataDir,authResolver=resolveSite
               extraRequest();
               const summaryHeaders=Object.fromEntries(['session_id','x-session-id','x-session-affinity','x-client-request-id'].map(name=>[name,summaryBody.prompt_cache_key]));
               const response=await upstream({...site,bodyOverrides:{}},candidate.model,summaryBody,summarySignal,summaryHeaders,{kind:'summary',clientSignal:clientController.signal});
-              if(!response.ok) {const status=response.status;await response.body?.cancel();throw Object.assign(new HttpError(502,`自动接续的摘要请求失败（HTTP ${status}）`),{upstreamFailure:penalizedStatus(status),upstreamHttpStatus:status,retryAfterMs:retryAfterMs(response.headers.get('retry-after'))});}
+              if(!response.ok) {const status=response.status;
+                const streamCode=await rejectionCode(response);
+                if(!response.bodyUsed)await response.body?.cancel();
+                throw Object.assign(new HttpError(502,'自动接续的摘要请求失败（HTTP '+status+(streamCode?' · '+streamCode:'')+'）'),
+                  {streamCode,upstreamFailure:penalizedStatus(status),upstreamHttpStatus:status,retryAfterMs:retryAfterMs(response.headers.get('retry-after'))});}
               return boundedJson(response);
             };
             try {
@@ -309,7 +321,15 @@ export async function createApp({dataDir=defaultDataDir,authResolver=resolveSite
               return prepared;
             }
           };
-          let prepared=continuationRequest?.due?await compact('接近100次请求上限'):(continuationRequest?.apply() || {body,headers:{}});
+          const compact=async reason=>{
+            const result=await recover(reason);
+            checkpoints.set(site,result);
+            return result;
+          };
+          const previous=checkpoints.get(site);
+          const reason=!previous && continuationRequest?.reason;
+          let prepared=previous ?? (reason?await compact(reason):(continuationRequest?.apply() || {body,headers:{}}));
+          const canCompact=()=>!checkpoints.has(site) && continuationRequest?.canCompact;
           // Preserve only session fields already present in the outgoing request body.
           const cacheKey=prepared.body.prompt_cache_key;
           if(protocol==='responses' && typeof cacheKey==='string' && /^[A-Za-z0-9._:-]{1,128}$/.test(cacheKey)) {
@@ -319,33 +339,41 @@ export async function createApp({dataDir=defaultDataDir,authResolver=resolveSite
           }
           startFirstOutput();
           continuationRequest?.attempted();
-          response=await upstream(site,candidate.model,prepared.body,signal,prepared.headers,{kind:'relay',clientSignal:clientController.signal}); upstreamStatus=response.status;receivedUpstream=true;
+          const forward=async()=>{
+            const outgoing=prepared.headers;
+            response=await upstream(site,candidate.model,prepared.body,signal,outgoing,{kind:'relay',continued:prepared.body!==body,clientSignal:clientController.signal});
+            upstreamStatus=response.status;receivedUpstream=true;
+          };
+          await forward();
           let code=await rejectionCode(response);
-          if(response.status===400 && continuationRequest && !continuationRequest.recovered) {
-            if(isTurnLimit({code})) {
-              attempts.push({siteId:site.id,model:candidate.model,status:400,reason:'会话达到100次上限，尝试摘要接续'});
-              prepared=await compact('上游会话已触顶');
-              startFirstOutput();
-              extraRequest();continuationRequest.attempted();
-              response=await upstream(site,candidate.model,prepared.body,signal,prepared.headers,{kind:'relay',clientSignal:clientController.signal});upstreamStatus=response.status;receivedUpstream=true;
-            }
+          if(response.status===400 && canCompact() && (isTurnLimit({code}) || code==='context_length_exceeded')) {
+            const reason=isTurnLimit({code})?'上游会话已触顶':'上游上下文已超限';
+            attempts.push({siteId:site.id,model:candidate.model,status:400,reason:reason+'，尝试摘要接续'});
+            prepared=await compact(reason);
+            startFirstOutput();
+            extraRequest();continuationRequest.attempted();
+            await forward();
+            code=await rejectionCode(response);
           }
           if(!response.ok) {
             await response.body?.cancel();
             lastStatus=response.status;
-            if(!response.bodyUsed)code=await rejectionCode(response);
             const penalize=penalizedStatus(response.status);if(penalize)failed(site);adaptive.record(site.id,candidate.model,{success:false,latencyMs:Date.now()-stepStart,penalize});if(penalize)adaptive.forget(sessionKey,site.id,candidate.model);
             adaptive.forget(turnKey,site.id,candidate.model);
             attempts.push({siteId:site.id,model:candidate.model,status:response.status,latencyMs:Date.now()-stepStart,reason:`HTTP ${response.status}`+(code?' · '+code:'')});
             // Retry rules belong to each site. A non-retryable request failure ends the attempt chain.
-            if(!site.retryStatuses.includes(response.status) || code==='client_not_allowed' || code==='permission_denied'){terminalStatus=response.status;break routes;}
+            if(!site.retryStatuses.includes(response.status) || code==='client_not_allowed' || code==='permission_denied' ||
+               (continuationRequest && (isTurnLimit({code}) || code==='context_length_exceeded'))){
+              terminalStatus=response.status;terminalCode=code;break routes;
+            }
             retry.failed({status:response.status,after:retryAfterMs(response.headers.get('retry-after'))});
             continue;
           }
-          if(body.stream) {
+          // A limit can also arrive in an SSE error before any output is sent.
+          while(body.stream) {
             if(!response.headers.get('content-type')?.includes('text/event-stream')) {await response.body?.cancel(); throw new HttpError(502,'上游未返回 SSE 流');}
             const reader=response.body.getReader();
-            const observer=observeSse(protocol); let prefix=Buffer.alloc(0);
+            const observer=observeSse(protocol,usage=>continuationRequest?.recordUsage(usage)); let prefix=Buffer.alloc(0);
             try {
               while(!observer.ready) {
                 const item=await reader.read();
@@ -357,16 +385,34 @@ export async function createApp({dataDir=defaultDataDir,authResolver=resolveSite
               signal.throwIfAborted();
               clearTimeout(firstOutputTimer);firstOutputTimer=null;
               firstOutputMs=observer.firstOutputAt===null?null:Math.max(0,observer.firstOutputAt-stepStart);
-            } catch(e) {await reader.cancel().catch(()=>{});reader.releaseLock();throw e;}
+            } catch(e) {
+              await reader.cancel().catch(()=>{});reader.releaseLock();
+              if(observer.ready || !canCompact() || !['context_length_exceeded','session_turn_limit_exceeded'].includes(e.streamCode))throw e;
+              metrics.error(response);
+              attempts.push({siteId:site.id,model:candidate.model,status:502,reason:e.message});
+              prepared=await compact(e.streamCode==='context_length_exceeded'?'上游上下文已超限':'上游会话已触顶');
+              startFirstOutput();
+              extraRequest();continuationRequest.attempted();
+              await forward();
+              if(!response.ok){
+                const rejection=await rejectionCode(response);
+                if(!response.bodyUsed)await response.body?.cancel();
+                throw Object.assign(new HttpError(response.status,'HTTP '+response.status+(rejection?' · '+rejection:'')),{upstreamHttpStatus:response.status,streamCode:rejection});
+              }
+              continue;
+            }
             retry.stop();
             retry.headers();
             committed=true;
             const stream=Readable.from((async function*(){try{yield prefix; while(true){const item=await reader.read();if(item.done){observer.finish();break;} observer.push(item.value);firstOutputMs=observer.firstOutputAt===null?null:Math.max(0,observer.firstOutputAt-stepStart);yield item.value;}}catch(e){if(!clientController.signal.aborted)upstreamStreamError=true;throw e;}finally{await reader.cancel().catch(()=>{});reader.releaseLock();}})());
             await pipeline(stream,res,{signal});
-          } else {
+            break;
+          }
+          if(!body.stream) {
             const result=await boundedJson(response);
             if(result.error || result.status==='failed' || (protocol==='chat'?!Array.isArray(result.choices):!Array.isArray(result.output))) throw new HttpError(502,'上游返回失败或非预期数据');
             signal.throwIfAborted();
+            continuationRequest?.recordUsage(result.usage);
             committed=true; send(res,200,result);
           }
           runtimeFor(site.id).successes++; runtimeFor(site.id).coolUntil=0;
@@ -389,6 +435,12 @@ export async function createApp({dataDir=defaultDataDir,authResolver=resolveSite
           adaptive.forget(turnKey,site.id,candidate.model);
           attempts.push({siteId:site.id,model:candidate.model,status:e.status || 0,latencyMs:Date.now()-stepStart,reason:committed?(e instanceof HttpError?`${e.message}，未重发`:'输出中断，未重发'):(e instanceof HttpError || e.continuation?e.message:'连接失败或请求超时')});
           if(committed) {finishLog({ok:false}); if(!res.destroyed)res.destroy(); return;}
+          if(['permission_denied','client_not_allowed'].includes(e.streamCode)){
+            terminalStatus=403;terminalCode=e.streamCode;break routes;
+          }
+          if(continuationRequest && ['context_length_exceeded','session_turn_limit_exceeded'].includes(e.streamCode)){
+            terminalStatus=400;terminalCode=e.streamCode;break routes;
+          }
           if(e.upstreamHttpStatus && !site.retryStatuses.includes(e.upstreamHttpStatus)) {
             terminalStatus=e.upstreamHttpStatus;break routes;
           }
@@ -401,7 +453,11 @@ export async function createApp({dataDir=defaultDataDir,authResolver=resolveSite
       }
       if(clientController.signal.aborted)return;
       finishLog({ok:false});
-      if(terminalStatus!==null)retry.finish(terminalStatus,{message:`上游线路拒绝请求（HTTP ${terminalStatus}），已按本站策略停止重试`,type:'upstream_rejected',request_id:requestId});
+      if(terminalStatus!==null){
+        const detail=terminalCode==='client_not_allowed'?'上游拒绝此客户端，请核对站点允许的接入方式':'已按本站策略停止重试';
+        const message='上游线路拒绝请求（HTTP '+terminalStatus+(terminalCode?' · '+terminalCode:'')+'），'+detail;
+        retry.finish(terminalStatus,{message,type:'upstream_rejected',request_id:requestId});
+      }
       else if(opaque && routeCandidates.length===1 && attempts.some(a=>a.siteId===routeCandidates[0].siteId && a.status>=400 && a.status<=599))retry.finish(lastStatus,{message:`固定会话线路拒绝请求（HTTP ${lastStatus}），未跨站重试`,type:'pinned_upstream_rejected',request_id:requestId});
       else retry.finish(503,{message:retry.expired?'自动重试时间已用完':'当前分组没有可用线路，请查看管理页尝试记录',type:'route_pool_unavailable',request_id:requestId,last_upstream_status:lastStatus>=400&&lastStatus<=599?lastStatus:null});
     } finally {
