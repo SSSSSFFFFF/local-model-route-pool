@@ -15,7 +15,7 @@ A lightweight, local-first OpenAI-compatible gateway that puts multiple upstream
 - **Serial failover:** only one upstream request is active at a time. Network errors and configured HTTP statuses normally retry the same site/model once before trying a backup. A rate limit can move another site ahead. The default retry statuses for newly added sites are 401, 403, 408, 429, 500, 502, 503, and 504. An upstream may have processed a failed request before the gateway retries, so additional charges are possible.
 - **No retry after output starts:** once actual model output is committed to the client, a later stream interruption is not replayed to another provider. This avoids accidentally repeating agent tool actions.
 - **SSE and tool-call passthrough:** forwards Responses and Chat Completions in their original protocols. Responses function calls receive structural completeness checks; the gateway does not translate protocols or validate tool-specific business schemas.
-- **Optional Responses continuation:** for enabled sites, long complete histories can be summarized before common turn limits. Summaries are lossy, kept in memory, and consume upstream requests.
+- **Optional Responses continuation:** for enabled sites with complete history, the gateway attempts a summary after 90 attempts on the current site, 90 visible model steps across sites, or 80 user messages. Parallel tool calls in one reply count as one step. Only the retained tail and new history count after a checkpoint. Failed attempts without a reply cannot be inferred from history. Summaries are lossy, kept in memory, and consume upstream requests.
 - **Local dashboard and metrics:** manage sites and route groups; inspect calls, failures, cancellations, token usage, TTFT, latency, TPS, and adaptive scores.
 - **Privacy-minded local metadata:** prompts and response bodies are not written to metrics or adaptive-score files. Credentials are resolved from environment variables or DSH credential references rather than stored in the route configuration.
 
@@ -141,7 +141,7 @@ MIT. See [`LICENSE`](LICENSE).
 - **串行故障切换。** 一次只向一个上游发请求，不做并行竞速。网络错误以及站点配置的可重试 HTTP 状态会触发下一候选；新站默认状态为 401、403、408、429、500、502、503、504。错误响应在上游可能已处理请求，因此切换仍可能产生多次计费。
 - **输出后不重发。** SSE 有效输出提交给客户端后，即使流中断也不会把同一请求重发到另一线路，避免 Agent 重复执行工具。
 - **SSE 与工具调用透传。** 保持上游 Responses/Chat 协议、SSE 事件和工具调用结构；Responses function call 会检查结束事件、参数 JSON、名称和调用 ID。不做不同协议间转换，也不验证工具参数的业务语义。
-- **可选 Responses 长会话摘要接续。** 仅对启用了自动接续的 Responses 站点生效；稳定会话请求达到 90 次或完整历史达到 80 条用户消息时可提前摘要，也会识别结构化的会话轮数上限错误并尝试一次恢复。摘要会消耗上游调用额度且属于有损压缩；摘要只暂存内存，最多约 64 个会话、16 MiB，闲置 4 小时清理，重启后清除。
+- **可选 Responses 长会话摘要接续。** 仅对启用了自动接续的 Responses 站点生效；稳定会话在本站累计请求 90 次、完整历史中可识别的模型回复达到 90 步或用户消息达到 80 条，任一条件满足就会在转发前尝试摘要。历史步数包含其他站点的回复，同一回复中的并行工具调用合计一步，已有摘要时只统计保留的尾部和新增历史。没有留下回复的失败请求无法从历史还原。网关也会识别结构化的会话轮数上限错误并尝试一次恢复。摘要会消耗上游调用额度且属于有损压缩；摘要只暂存内存，最多约 64 个会话、16 MiB，闲置 4 小时清理，重启后清除。
 - **本机管理与统计。** 网页管理站点、限制、候选组和请求记录；统计调用、成功/失败/取消、Token usage、TTFT、总耗时及 TPS。用量统计保留 30 天。
 - **不保存聊天正文。** 配置、Token 数值、耗时和自适应健康样本保存在本机 JSON；不会把提示词或响应正文写入统计文件。
 

@@ -12,6 +12,27 @@ export function isTurnLimit(value) {
   return value?.code==='session_turn_limit_exceeded' || value?.error?.code==='session_turn_limit_exceeded';
 }
 
+// Responses history survives route changes. A reply can include commentary,
+// reasoning and multiple parallel calls before the first tool result.
+function historyCounts(input,start=0) {
+  let users=0,steps=0,inReply=false;
+  for(let i=start;i<input.length;i++) {
+    const item=input[i];
+    if(item?.type==='reasoning')continue;
+    if(item?.role==='assistant') {
+      steps++;
+      inReply=true;
+    } else if(item?.type==='function_call') {
+      if(!inReply)steps++;
+      inReply=true;
+    } else {
+      if(item?.role==='user')users++;
+      inReply=false;
+    }
+  }
+  return {users,steps};
+}
+
 // Cut only between complete call/result pairs; keep recent input verbatim in meaning.
 function cutHistory(input) {
   const pending=new Set(); let cut=0;
@@ -94,7 +115,6 @@ export function createContinuation() {
       if(!site.autoContinue || site.protocol!=='responses') return null;
       const key=sessionKey(site,body,headers);
       const fullHistory=Array.isArray(body.input) && !body.previous_response_id && !body.conversation && !body.input.some(item=>item.type==='item_reference');
-      const historyTurns=fullHistory?body.input.filter(item=>item?.role==='user').length:0;
       prune();
       let state=key?sessions.get(key):null;
       if(state?.busy) throw recoveryError('同一会话正在接续或请求中，请稍后重试');
@@ -114,8 +134,10 @@ export function createContinuation() {
       };
       return {
         get due(){
-          const turns=state.summary?body.input.slice(state.cut).filter(item=>item?.role==='user').length:historyTurns;
-          return (!!key && state.count>=limit) || turns>=(state.nextSummaryAt??historyLimit);
+          if(!fullHistory)return false;
+          if(key && state.count>=limit)return true;
+          const {users,steps}=historyCounts(body.input,state.cut);
+          return users>=(state.nextSummaryAt?.users??historyLimit) || steps>=(state.nextSummaryAt?.steps??limit);
         },
         get recovered(){return recovered;},
         apply,
@@ -159,7 +181,8 @@ export function createContinuation() {
             state.prefixLength=Math.max(1,body.input.length-8);
             state.prefix=digest(body.input.slice(0,state.prefixLength));
           }
-          state.nextSummaryAt=tail.filter(item=>item?.role==='user').length+historyLimit;
+          const {users,steps}=historyCounts(tail);
+          state.nextSummaryAt={users:users+historyLimit,steps:steps+limit};
           return apply();
         },
         async compact(requestSummary) {
